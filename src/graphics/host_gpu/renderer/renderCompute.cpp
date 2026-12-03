@@ -32,14 +32,94 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
+namespace {
+
+// Process-lifetime switches for the indirect-dispatch A/B diagnostics.
+struct IndirectDispatchOptions {
+	bool                    trace = false;
+	bool                    clamp = false;
+	std::optional<uint64_t> skip_hash;
+};
+
+const IndirectDispatchOptions& GetIndirectDispatchOptions() {
+	static const IndirectDispatchOptions options = [] {
+		IndirectDispatchOptions result;
+		if (const char* value = std::getenv("KYTY_TRACE_INDIRECT_DISPATCH");
+		    value != nullptr && value[0] != '\0' && value[0] != '0') {
+			result.trace = true;
+		}
+		if (const char* value = std::getenv("KYTY_CLAMP_INDIRECT_DISPATCH");
+		    value != nullptr && value[0] != '\0' && value[0] != '0') {
+			result.clamp = true;
+		}
+		if (const char* value = std::getenv("KYTY_SKIP_SHADER_HASH");
+		    value != nullptr && value[0] != '\0') {
+			char*      end    = nullptr;
+			const auto parsed = std::strtoull(value, &end, 16);
+			if (end != value && *end == '\0') {
+				result.skip_hash = parsed;
+			}
+		}
+		return result;
+	}();
+	return options;
+}
+
+// Diagnostic rate limits. Only the GPU thread records indirect dispatches.
+struct IndirectDispatchLog {
+	uint64_t                             trace_count      = 0;
+	uint64_t                             skipped          = 0;
+	bool                                 invalid_overflow = false;
+	std::vector<std::array<uint64_t, 4>> invalid; // hash, x, y, z
+	std::vector<uint64_t>                skipped_hashes;
+};
+
+IndirectDispatchLog& GetIndirectDispatchLog() {
+	static IndirectDispatchLog log;
+	return log;
+}
+
+// One line per hash and count triple; a broken stream still cannot flood the log.
+bool ShouldLogInvalidCounts(uint64_t hash, const vk::DispatchIndirectCommand& args) {
+	auto& log = GetIndirectDispatchLog();
+	for (const auto& seen: log.invalid) {
+		if (seen[0] == hash && seen[1] == args.x && seen[2] == args.y && seen[3] == args.z) {
+			return false;
+		}
+	}
+	if (log.invalid.size() >= 64) {
+		if (!log.invalid_overflow) {
+			log.invalid_overflow = true;
+			LOGF("graphics: further invalid indirect dispatch counts are not logged\n");
+		}
+		return false;
+	}
+	log.invalid.push_back({hash, args.x, args.y, args.z});
+	return true;
+}
+
+bool IsFirstSkipOfHash(uint64_t hash) {
+	auto& log = GetIndirectDispatchLog();
+	if (std::find(log.skipped_hashes.begin(), log.skipped_hashes.end(), hash) !=
+	    log.skipped_hashes.end()) {
+		return false;
+	}
+	log.skipped_hashes.push_back(hash);
+	return true;
+}
+
+} // namespace
+
 static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
                                  GuestRange destination, uint32_t output_buffer = UINT32_MAX) {
 	for (uint32_t i = 0; i < sources.size(); ++i) {
@@ -535,10 +615,13 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
-	vk::DispatchIndirectCommand args {};
-	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
-	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
-	    (args.x == 0 || args.y == 0 || args.z == 0)) {
+	vk::DispatchIndirectCommand guest_args {};
+	const bool args_gpu_dirty =
+	    m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(guest_args));
+	const bool guest_args_valid =
+	    !args_gpu_dirty &&
+	    LibKernel::Memory::TryReadBacking(args_addr, &guest_args, sizeof(guest_args));
+	if (guest_args_valid && (guest_args.x == 0 || guest_args.y == 0 || guest_args.z == 0)) {
 		return;
 	}
 	const auto& cs_regs = buffer.GetShaders().GetCs();
@@ -575,13 +658,70 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	const auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF((args_offset & 3u) != 0);
-	RebindBuffers(bindings);
-	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
-	               std::span {&descriptor_stage, 1u});
-	const auto vk_buffer = buffer.Handle();
-	if (HasStorageWrites(input_info, bindings)) {
-		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+
+	// Diagnostic read of the counts the submit consumes: the host mapping of the obtained buffer is
+	// authoritative; the guest backing is a proxy when the buffer is device-local.
+	vk::DispatchIndirectCommand args {};
+	const char* args_source = "none";
+	bool        args_read   = false;
+	const auto  mapped      = args_buffer->Mapped();
+	if (args_offset <= mapped.size() && sizeof(args) <= mapped.size() - args_offset) {
+		std::memcpy(&args, mapped.data() + args_offset, sizeof(args));
+		args_source = "buffer";
+		args_read   = true;
+	} else if (guest_args_valid) {
+		args        = guest_args;
+		args_source = "guest";
+		args_read   = true;
+	} else if (LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args))) {
+		args_source = "guest";
+		args_read   = true;
 	}
+
+	const auto& options = GetIndirectDispatchOptions();
+	const auto& limits  = m_context.GetGraphics().physical_device_properties.limits;
+	const std::array<uint32_t, 3> max_groups {
+	    limits.maxComputeWorkGroupCount[0],
+	    limits.maxComputeWorkGroupCount[1],
+	    limits.maxComputeWorkGroupCount[2],
+	};
+	const auto module_id = input_info.stage.module->id;
+	const auto hash      = program.shader_hash;
+	const bool args_in_range =
+	    !args_read ||
+	    (args.x <= max_groups[0] && args.y <= max_groups[1] && args.z <= max_groups[2]);
+	bool clamp_applied = false;
+	if (args_read && !args_in_range) {
+		const auto original = args;
+		if (options.clamp) {
+			args.x        = std::min(args.x, max_groups[0]);
+			args.y        = std::min(args.y, max_groups[1]);
+			args.z        = std::min(args.z, max_groups[2]);
+			clamp_applied = true;
+		}
+		if (ShouldLogInvalidCounts(hash, original)) {
+			LOGF("graphics: indirect dispatch invalid group counts hash=0x%016" PRIx64
+			     " mod=0x%016" PRIx64 " args=0x%016" PRIx64 " counts=%u/%u/%u"
+			     " limits=%u/%u/%u dirty=%u src=%s clamp=%u clamped=%u/%u/%u\n",
+			     hash, module_id, args_addr, original.x, original.y, original.z, max_groups[0],
+			     max_groups[1], max_groups[2], args_gpu_dirty ? 1u : 0u, args_source,
+			     clamp_applied ? 1u : 0u, args.x, args.y, args.z);
+		}
+	}
+	if (options.trace) {
+		auto&      log  = GetIndirectDispatchLog();
+		const auto seen = ++log.trace_count;
+		if (seen <= 200 || seen % 1000 == 0) {
+			LOGF("graphics: indirect dispatch trace #%" PRIu64 " hash=0x%016" PRIx64
+			     " mod=0x%016" PRIx64 " args=0x%016" PRIx64 " counts=%u/%u/%u"
+			     " limits=%u/%u/%u dirty=%u src=%s valid=%u skipped=%" PRIu64 "\n",
+			     seen, hash, module_id, args_addr, args.x, args.y, args.z, max_groups[0],
+			     max_groups[1], max_groups[2], args_gpu_dirty ? 1u : 0u, args_source,
+			     args_in_range ? 1u : 0u, log.skipped);
+		}
+	}
+	const bool skip = options.skip_hash.has_value() && *options.skip_hash == hash;
+
 	GpuTrace::Entry trace {};
 	trace.frame      = static_cast<uint64_t>(m_context.GetGpu().GetFrameNum());
 	trace.tick       = m_context.GetCommandScheduler().CurrentTick();
@@ -589,11 +729,39 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	trace.kind       = GpuTrace::Kind::DispatchIndirect;
 	trace.pipeline   = reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline.pipeline));
 	trace.args_addr  = args_addr;
+	trace.count[0]   = args.x;
+	trace.count[1]   = args.y;
+	trace.count[2]   = args.z;
+	trace.skipped    = skip;
 	GpuTrace::SetStage(trace, input_info.stage, GpuTrace::Stage::Cs, cs_regs.cs_regs.data_addr);
 	GpuTrace::Record(trace);
 
+	if (skip) {
+		auto& log = GetIndirectDispatchLog();
+		log.skipped++;
+		if (IsFirstSkipOfHash(hash) || log.skipped % 1000 == 0) {
+			LOGF("graphics: skipping indirect dispatch hash=0x%016" PRIx64 " mod=0x%016" PRIx64
+			     " args=0x%016" PRIx64 " counts=%u/%u/%u skipped_total=%" PRIu64 "\n",
+			     hash, module_id, args_addr, args.x, args.y, args.z, log.skipped);
+		}
+		ResetBindings();
+		return;
+	}
+
+	RebindBuffers(bindings);
+	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+	               std::span {&descriptor_stage, 1u});
+	const auto vk_buffer = buffer.Handle();
+	if (HasStorageWrites(input_info, bindings)) {
+		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	}
+
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
-	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	if (clamp_applied) {
+		vk_buffer.dispatch(args.x, args.y, args.z);
+	} else {
+		vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();

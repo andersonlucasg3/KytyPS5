@@ -48,12 +48,15 @@ struct Entry {
 	uint64_t shader_addr = 0; // Guest address of the shader binary.
 	uint64_t pipeline    = 0;
 	uint64_t args_addr   = 0; // Indirect argument records; 0 when the command is direct.
-	// index_count or vertex_count, instance_count, dispatch groups (0 when indirect).
+	// index_count or vertex_count, instance_count, dispatch groups. An indirect dispatch records
+	// the argument values read for the diagnostics; 0 when they could not be read.
 	uint32_t count[3]    = {0, 0, 0};
 	uint32_t image_count = 0;
 	// The program's image count differs from its bound resource snapshot.
 	bool  snapshot_mismatch = false;
 	bool  images_truncated  = false;
+	// A diagnostic skip (KYTY_SKIP_SHADER_HASH) suppressed the command before submission.
+	bool  skipped           = false;
 	Image images[MaxImages];
 };
 

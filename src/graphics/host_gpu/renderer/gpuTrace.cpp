@@ -148,6 +148,9 @@ void Dump(const char* result, uint64_t wait_tick, uint64_t known_tick, uint64_t 
 		               entry.module_id, entry.shader_addr, entry.pipeline, entry.count[0],
 		               entry.count[1], entry.count[2], entry.args_addr,
 		               entry.snapshot_mismatch ? 1 : 0, entry.image_count);
+		if (entry.skipped) {
+			text += " skip=1";
+		}
 		if (entry.images_truncated) {
 			text += '+';
 		}
