@@ -115,10 +115,19 @@ void PackageSource::ReadExactAt(void* data, uint64_t size, int64_t offset) const
 		                   &overlapped);
 		if (!ok) {
 			DWORD err = GetLastError();
-			if (err == ERROR_HANDLE_EOF) {
+			if (err == ERROR_IO_PENDING) {
+				if (!GetOverlappedResult(m_handle->handle, &overlapped, &got, TRUE)) {
+					err = GetLastError();
+					if (err == ERROR_HANDLE_EOF) {
+						break;
+					}
+					throw PkgException(PkgError::Io, "PKG overlapped read failed.");
+				}
+			} else if (err == ERROR_HANDLE_EOF) {
 				break;
+			} else {
+				throw PkgException(PkgError::Io, "PKG overlapped read failed.");
 			}
-			throw PkgException(PkgError::Io, "PKG overlapped read failed.");
 		}
 		if (got == 0) {
 			break;
