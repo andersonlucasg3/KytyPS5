@@ -21,8 +21,48 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
+#include <mutex>
 
 namespace Libs::Graphics {
+
+namespace {
+
+// Headroom kept out of the cache thresholds so that allocations ignoring them (stream buffers,
+// pipeline data, driver internals) still fit. KYTY_VRAM_RESERVE_MB overrides the 1536 MiB
+// default; values outside 256..4096 are clamped.
+uint64_t GetVramReserveBytes() {
+	static const uint64_t reserve = [] {
+		constexpr int64_t DefaultReserveMb = 1536;
+		constexpr int64_t MinReserveMb     = 256;
+		constexpr int64_t MaxReserveMb     = 4096;
+		int64_t           reserve_mb       = DefaultReserveMb;
+		const char*       value            = std::getenv("KYTY_VRAM_RESERVE_MB");
+		if (value != nullptr && value[0] != '\0') {
+			char*      end    = nullptr;
+			const auto parsed = std::strtoll(value, &end, 10);
+			if (end != value && *end == '\0') {
+				reserve_mb = std::clamp<int64_t>(parsed, MinReserveMb, MaxReserveMb);
+			}
+		}
+		return static_cast<uint64_t>(reserve_mb) * 1024 * 1024;
+	}();
+	return reserve;
+}
+
+// The budget reported by VK_EXT_memory_budget moves with the system pressure; the first value is
+// the one the caches derive their thresholds from, so log it once.
+void LogEffectiveBudgetOnce(uint64_t budget, uint64_t reserve, uint64_t effective) {
+	static std::once_flag once;
+	std::call_once(once, [&] {
+		constexpr uint64_t MiB = 1024 * 1024;
+		LOGF("VRAM: budget=%" PRIu64 " MiB, reserve=%" PRIu64 " MiB, effective budget=%" PRIu64
+		     " MiB\n",
+		     budget / MiB, reserve / MiB, effective / MiB);
+	});
+}
+
+} // namespace
 
 bool GraphicContext::CreateAllocator() {
 	KYTY_PROFILER_FUNCTION();
@@ -139,7 +179,10 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 		}
 	}
 	if (discrete) {
-		return budget - std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
+		const uint64_t reserve   = GetVramReserveBytes();
+		const uint64_t effective = budget > reserve ? budget - reserve : budget / 2;
+		LogEffectiveBudgetOnce(budget, reserve, effective);
+		return effective;
 	}
 	constexpr uint64_t system_reserve = 8ull * 1024 * 1024 * 1024;
 	const auto         available      = budget > usage ? budget - usage : uint64_t {0};

@@ -45,7 +45,24 @@ namespace Libs::Graphics {
 
 namespace {
 
-constexpr auto DriverCacheSaveInterval = std::chrono::minutes {1};
+constexpr auto DriverCacheSaveInterval = std::chrono::minutes {10};
+
+// KYTY_PIPELINE_CACHE_SAVE_SECONDS overrides the save interval, clamped to 30..3600 seconds.
+std::chrono::seconds ConfiguredDriverCacheSaveInterval() {
+	static const auto resolved = [] {
+		auto interval = std::chrono::duration_cast<std::chrono::seconds>(DriverCacheSaveInterval);
+		const char* value = std::getenv("KYTY_PIPELINE_CACHE_SAVE_SECONDS");
+		if (value != nullptr && value[0] != '\0') {
+			char*      end     = nullptr;
+			const auto seconds = std::strtoll(value, &end, 10);
+			if (end != value && *end == '\0') {
+				interval = std::chrono::seconds {std::clamp<long long>(seconds, 30, 3600)};
+			}
+		}
+		return interval;
+	}();
+	return resolved;
+}
 
 // Logs about prefetched pipelines stop after this many of each outcome.
 constexpr uint32_t MaxPrefetchLogs = 32;
@@ -403,7 +420,8 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              ShaderRecompiler::IR::ImageHeapSource* image_heap,
                              const std::filesystem::path&           shader_store)
     : m_graphics(graphics), m_image_heap(image_heap),
-      m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval),
+      m_next_driver_cache_save(std::chrono::steady_clock::now() +
+                               ConfiguredDriverCacheSaveInterval()),
       m_prefetch(*this) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
@@ -517,7 +535,7 @@ void PipelineCache::CheckpointDriverCache() {
 	m_driver_cache_dirty = true;
 	if (const auto now = std::chrono::steady_clock::now(); now >= m_next_driver_cache_save) {
 		m_driver_cache_dirty     = false;
-		m_next_driver_cache_save = now + DriverCacheSaveInterval;
+		m_next_driver_cache_save = now + ConfiguredDriverCacheSaveInterval();
 		// The cache object is internally synchronized, so pipelines may be created meanwhile.
 		m_store.Post([this] { WriteDriverCache(); });
 	}
@@ -532,7 +550,8 @@ void PipelineCache::Save() {
 }
 
 void PipelineCache::WriteDriverCache() const {
-	size_t               size = 0;
+	const auto           start = std::chrono::steady_clock::now();
+	size_t               size  = 0;
 	vk::Result           result;
 	std::vector<uint8_t> payload;
 	for (uint32_t attempt = 0; attempt < 3; attempt++) {
@@ -555,6 +574,8 @@ void PipelineCache::WriteDriverCache() const {
 		return;
 	}
 	payload.resize(size);
+	const auto megabytes = static_cast<double>(payload.size()) / 1'000'000.0;
+	PipelineCacheLog("Vulkan pipeline cache: saving {:.2f} MB", megabytes);
 	auto       prefix       = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
 	const auto payload_hash = XXH3_64bits(payload.data(), payload.size());
 	prefix.append(reinterpret_cast<const char*>(&payload_hash), sizeof(payload_hash));
@@ -583,9 +604,9 @@ void PipelineCache::WriteDriverCache() const {
 		                 Common::PathToString(m_driver_cache_path));
 		return;
 	}
-	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB to {}",
-	                 static_cast<double>(payload.size()) / 1'000'000.0,
-	                 Common::PathToString(m_driver_cache_path));
+	const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+	    std::chrono::steady_clock::now() - start);
+	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB in {} ms", megabytes, elapsed.count());
 }
 
 void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state) {

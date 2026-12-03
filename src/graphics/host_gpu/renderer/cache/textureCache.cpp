@@ -2132,14 +2132,20 @@ void TextureCache::RunGarbageCollector() {
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
 	}
-	const auto collect = [&](bool allow_aggressive) {
+	// Pass 0 retires the oldest images; later aggressive passes chase the critical target,
+	// re-reading the global usage between them. At most MaxGcPasses collects per call, and an
+	// aggressive pass retires up to 80, 120 and 160 images so a large overflow can be closed
+	// without waiting several frames.
+	constexpr uint32_t MaxGcPasses                      = 4;
+	constexpr size_t   AggressiveDeletions[MaxGcPasses] = {0, 80, 120, 160};
+	const auto         collect = [&](bool allow_aggressive, size_t aggressive_deletions) {
 		bool     pressured  = m_total_used_memory >= m_pressure_gc_memory;
 		bool     aggressive = allow_aggressive && m_total_used_memory >= m_critical_gc_memory;
 		uint64_t age        = 16;
 		size_t   deletions  = 10;
 		if (aggressive) {
 			age       = 160;
-			deletions = 40;
+			deletions = aggressive_deletions;
 		} else if (pressured) {
 			age       = 80;
 			deletions = 20;
@@ -2149,6 +2155,7 @@ void TextureCache::RunGarbageCollector() {
 		// Deleting depth recursively deletes its stencil association, so finish LRU traversal
 		// first.
 		m_lru_cache.ForEachItemBelow(tick - age, [&](ImageId id) { candidates.push_back(id); });
+		bool freed = false;
 		for (const auto id: candidates) {
 			if (deletions == 0) {
 				break;
@@ -2168,6 +2175,7 @@ void TextureCache::RunGarbageCollector() {
 			}
 			--deletions;
 			FreeImage(id);
+			freed = true;
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 			if (m_total_used_memory < m_critical_gc_memory && aggressive) {
 				deletions >>= 2;
@@ -2178,10 +2186,24 @@ void TextureCache::RunGarbageCollector() {
 				pressured = false;
 			}
 		}
+		return freed;
 	};
-	collect(false);
-	if (m_total_used_memory >= m_critical_gc_memory) {
-		collect(true);
+	for (uint32_t pass = 0; pass < MaxGcPasses; pass++) {
+		if (pass != 0) {
+			// Without the budget extension there is no progress to observe, so keep the single
+			// pass.
+			if (!m_graphics.CanReportMemoryUsage()) {
+				break;
+			}
+			m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
+			if (m_total_used_memory < m_critical_gc_memory) {
+				break;
+			}
+		}
+		if (!collect(pass != 0, AggressiveDeletions[pass])) {
+			// Nothing left to retire: another pass would repeat the same skipped candidates.
+			break;
+		}
 	}
 }
 

@@ -673,44 +673,69 @@ void BufferCache::RunGarbageCollector() {
 		return;
 	}
 
-	const bool     aggressive = m_total_used_memory >= m_critical_gc_memory;
-	const uint64_t age        = std::min<uint64_t>(aggressive ? 80 : 160, tick);
-	const size_t   limit      = aggressive ? 64 : 32;
-
-	std::vector<BufferId> dirty_buffers;
-	size_t                retire_count = 0;
-	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
-		auto& buffer = m_slot_buffers[id];
-		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
-		                                           buffer.Size(), "garbage collection");
-		const bool dirty = m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());
-		if (dirty && !aggressive) {
-			return false;
+	// Later passes chase the critical target, re-reading the global usage between them. At most
+	// MaxGcPasses passes per call, and an aggressive pass retires up to 64, 80, 120 and 160
+	// buffers so a large overflow can be closed without waiting several frames.
+	constexpr uint32_t MaxGcPasses                   = 4;
+	constexpr size_t   AggressiveLimits[MaxGcPasses] = {64, 80, 120, 160};
+	for (uint32_t pass = 0; pass < MaxGcPasses; pass++) {
+		if (pass != 0) {
+			// Without the budget extension there is no progress to observe, so keep the single
+			// pass.
+			if (!m_graphics.CanReportMemoryUsage()) {
+				break;
+			}
+			m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
+			if (m_total_used_memory < m_critical_gc_memory) {
+				break;
+			}
 		}
-		if (dirty) {
-			EXIT_NOT_IMPLEMENTED(!DownloadBufferMemory<true>(buffer, buffer.CpuAddress(), buffer.Size()));
-			dirty_buffers.push_back(id);
-		} else {
-			m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
-			DeleteBuffer(id);
-			Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferEvictions);
-		}
-		return ++retire_count == limit;
-	});
-	if (dirty_buffers.empty()) {
-		return;
-	}
 
-	// Publish all queued downloads before releasing their tracked pages and owners.
-	const auto completion_tick = m_scheduler.CurrentTick();
-	m_scheduler.Wait(completion_tick);
-	m_scheduler.WaitPriorityOperations(completion_tick);
-	for (const auto id: dirty_buffers) {
-		auto& buffer = m_slot_buffers[id];
-		m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
-		m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
-		Unregister(id);
-		m_slot_buffers.erase(id);
+		const bool     aggressive = m_total_used_memory >= m_critical_gc_memory;
+		const uint64_t age        = std::min<uint64_t>(aggressive ? 80 : 160, tick);
+		const size_t   limit      = aggressive ? AggressiveLimits[pass] : 32;
+
+		std::vector<BufferId> dirty_buffers;
+		size_t                retire_count = 0;
+		m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
+			auto& buffer = m_slot_buffers[id];
+			m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
+			                                           buffer.Size(), "garbage collection");
+			const bool dirty =
+			    m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());
+			if (dirty && !aggressive) {
+				return false;
+			}
+			if (dirty) {
+				EXIT_NOT_IMPLEMENTED(
+				    !DownloadBufferMemory<true>(buffer, buffer.CpuAddress(), buffer.Size()));
+				dirty_buffers.push_back(id);
+			} else {
+				m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
+				DeleteBuffer(id);
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferEvictions);
+			}
+			return ++retire_count == limit;
+		});
+		const size_t retired = retire_count + dirty_buffers.size();
+
+		if (!dirty_buffers.empty()) {
+			// Publish all queued downloads before releasing their tracked pages and owners.
+			const auto completion_tick = m_scheduler.CurrentTick();
+			m_scheduler.Wait(completion_tick);
+			m_scheduler.WaitPriorityOperations(completion_tick);
+			for (const auto id: dirty_buffers) {
+				auto& buffer = m_slot_buffers[id];
+				m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
+				m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
+				Unregister(id);
+				m_slot_buffers.erase(id);
+			}
+		}
+		if (retired == 0) {
+			// Nothing left to retire: another pass would repeat the same skipped candidates.
+			break;
+		}
 	}
 }
 
