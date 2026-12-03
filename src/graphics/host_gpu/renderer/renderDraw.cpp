@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/gpuTrace.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -1037,6 +1038,52 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	return true;
 }
 
+static GpuTrace::Stage TraceStage(ShaderType stage) {
+	switch (stage) {
+		case ShaderType::Vertex: return GpuTrace::Stage::Vs;
+		case ShaderType::Local: return GpuTrace::Stage::Ls;
+		case ShaderType::TessellationControl: return GpuTrace::Stage::Hs;
+		case ShaderType::TessellationEvaluation: return GpuTrace::Stage::Tes;
+		case ShaderType::Mesh: return GpuTrace::Stage::Mesh;
+		case ShaderType::Pixel: return GpuTrace::Stage::Ps;
+		case ShaderType::Compute: return GpuTrace::Stage::Cs;
+		default: return GpuTrace::Stage::None;
+	}
+}
+
+// The binary each logical stage is compiled from. Vertex, TES and NGG programs start at ES.
+static uint64_t TraceShaderAddr(const HW::Shader& shaders, ShaderType stage) {
+	switch (stage) {
+		case ShaderType::Local: return shaders.GetVs().ls_regs.data_addr;
+		case ShaderType::TessellationControl: return shaders.GetVs().hs_regs.data_addr;
+		case ShaderType::TessellationEvaluation:
+		case ShaderType::Mesh:
+		case ShaderType::Vertex: return shaders.GetVs().es_regs.data_addr;
+		case ShaderType::Pixel: return shaders.GetPs().ps_regs.data_addr;
+		case ShaderType::Compute: return shaders.GetCs().cs_regs.data_addr;
+		default: return 0;
+	}
+}
+
+// The fields every traced draw shares; the stage identity and images are filled per stage.
+static GpuTrace::Entry TraceDrawBase(const CommandBuffer& buffer, const DrawCallInfo& draw,
+                                     const DrawEmitInfo& emit, vk::Pipeline pipeline) {
+	GpuTrace::Entry entry {};
+	entry.frame      = static_cast<uint64_t>(buffer.GetContext().GetGpu().GetFrameNum());
+	entry.tick       = buffer.GetContext().GetCommandScheduler().CurrentTick();
+	entry.known_tick =
+	    buffer.GetContext().GetCommandScheduler().GetMasterSemaphore().KnownGpuTick();
+	entry.pipeline  = reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline));
+	entry.args_addr = emit.indirect.address;
+	entry.count[0]  = draw.index_count;
+	entry.count[1]  = draw.instance_count;
+	entry.kind      = emit.indirect.address != 0
+	                      ? (draw.indexed ? GpuTrace::Kind::DrawIndexedIndirect
+	                                      : GpuTrace::Kind::DrawIndirect)
+	                      : (draw.indexed ? GpuTrace::Kind::DrawIndexed : GpuTrace::Kind::DrawAuto);
+	return entry;
+}
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -1226,6 +1273,18 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		buffer.EndRendering();
 		ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
 	}
+	auto trace = TraceDrawBase(buffer, draw, emit, pipeline.pipeline);
+	const auto& last_vertex = vertex_stages.back();
+	GpuTrace::SetStage(trace, last_vertex.stage, TraceStage(last_vertex.logical_stage),
+	                   TraceShaderAddr(buffer.GetShaders(), last_vertex.logical_stage));
+	GpuTrace::Record(trace);
+	if (state.ps_active) {
+		trace = TraceDrawBase(buffer, draw, emit, pipeline.pipeline);
+		GpuTrace::SetStage(trace, state.ps_input_info.stage, GpuTrace::Stage::Ps,
+		                   TraceShaderAddr(buffer.GetShaders(), ShaderType::Pixel));
+		GpuTrace::Record(trace);
+	}
+
 	buffer.BeginRendering(rendering);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();

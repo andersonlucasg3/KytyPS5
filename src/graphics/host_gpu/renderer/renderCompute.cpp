@@ -12,6 +12,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/gpuTrace.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -487,6 +488,18 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 	}
 
+	GpuTrace::Entry trace {};
+	trace.frame      = static_cast<uint64_t>(m_context.GetGpu().GetFrameNum());
+	trace.tick       = m_context.GetCommandScheduler().CurrentTick();
+	trace.known_tick = m_context.GetCommandScheduler().GetMasterSemaphore().KnownGpuTick();
+	trace.kind       = GpuTrace::Kind::DispatchDirect;
+	trace.pipeline   = reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline.pipeline));
+	trace.count[0]   = thread_group_x;
+	trace.count[1]   = thread_group_y;
+	trace.count[2]   = thread_group_z;
+	GpuTrace::SetStage(trace, input_info.stage, GpuTrace::Stage::Cs, cs_regs.cs_regs.data_addr);
+	GpuTrace::Record(trace);
+
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
@@ -569,6 +582,16 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (HasStorageWrites(input_info, bindings)) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
+	GpuTrace::Entry trace {};
+	trace.frame      = static_cast<uint64_t>(m_context.GetGpu().GetFrameNum());
+	trace.tick       = m_context.GetCommandScheduler().CurrentTick();
+	trace.known_tick = m_context.GetCommandScheduler().GetMasterSemaphore().KnownGpuTick();
+	trace.kind       = GpuTrace::Kind::DispatchIndirect;
+	trace.pipeline   = reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline.pipeline));
+	trace.args_addr  = args_addr;
+	GpuTrace::SetStage(trace, input_info.stage, GpuTrace::Stage::Cs, cs_regs.cs_regs.data_addr);
+	GpuTrace::Record(trace);
+
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
