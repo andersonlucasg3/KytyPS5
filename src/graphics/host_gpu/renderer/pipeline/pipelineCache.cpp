@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/threads.h"
+#include "graphics/guest_gpu/command_processor/pipelinePrefetch.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -44,6 +45,9 @@ namespace Libs::Graphics {
 namespace {
 
 constexpr auto DriverCacheSaveInterval = std::chrono::minutes {1};
+
+// Logs about prefetched pipelines stop after this many of each outcome.
+constexpr uint32_t MaxPrefetchLogs = 32;
 
 uint8_t RemapSourceAlphaFactor(uint8_t factor) {
 	switch (static_cast<Prospero::BlendFactor>(factor)) {
@@ -398,19 +402,20 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              ShaderRecompiler::IR::ImageHeapSource* image_heap,
                              const std::filesystem::path&           shader_store)
     : m_graphics(graphics), m_image_heap(image_heap),
-      m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
+      m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval),
+      m_prefetch(*this) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
 	WarmUp(shader_store);
 }
 
 PipelineCache::~PipelineCache() {
+	// The workers use the modules and the driver cache, so they stop before those go away.
+	m_prefetch.Stop();
 	Save();
-	auto destroy = [this](const auto& pipelines) {
-		for (const auto& pipeline: pipelines | std::views::values) {
-			m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
-			m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
-			m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+	auto destroy = [this](auto& pipelines) {
+		for (auto& pipeline: pipelines | std::views::values) {
+			DestroyPipeline(pipeline);
 		}
 	};
 	destroy(m_graphics_pipelines);
@@ -421,6 +426,12 @@ PipelineCache::~PipelineCache() {
 		}
 	}
 	m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
+}
+
+void PipelineCache::DestroyPipeline(Pipeline& pipeline) {
+	m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
 }
 
 void PipelineCache::InitializeDriverCache() {
@@ -1174,10 +1185,15 @@ PipelineCache::LookaheadComputePipelineId(const HW::ComputeShaderInfo& regs, boo
 	}
 	// GetProgram binds the image heap; without the dispatch's BeginDraw its specialization can
 	// be stale, and the real dispatch would bind different heap state.
-	if (input_info.stage.module->info.info.uses_image_heap) {
+	const auto* module = input_info.stage.module;
+	if (module->info.info.uses_image_heap) {
 		return skip("image heap specialization");
 	}
-	return input_info.stage.module->id;
+	// The job copies the module and compiles outside the render mutex.
+	if (PipelinePrefetchCompileEnabled()) {
+		m_prefetch.EnqueueCompute(*module);
+	}
+	return module->id;
 }
 
 GraphicsPipelineKey BuildGraphicsPipelineKey(const GraphicContext& graphics, const HW::Context& ctx,
@@ -1374,11 +1390,17 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	const auto key = BuildGraphicsPipelineKey(m_graphics, command.GetRegisters(),
 	                                          command.GetUserConfig(), state, targets);
 
-	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
-	auto& pipeline        = iter->second;
-	if (!inserted) {
-		return pipeline;
+	// Short lock: the prefetch queue publishes under the same mutex, and compilation stays out.
+	Pipeline* slot = nullptr;
+	{
+		std::scoped_lock lock(m_pipeline_mutex);
+		auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
+		if (!inserted) {
+			return iter->second;
+		}
+		slot = &iter->second;
 	}
+	auto& pipeline = *slot;
 
 	if (graphics_debug_dump_enabled()) {
 		ShaderDbgDumpInputInfo(vs_input_info);
@@ -1404,11 +1426,17 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 
 	const auto& module = *input_info.stage.module;
 
-	auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
-	auto& pipeline        = iter->second;
-	if (!inserted) {
-		return pipeline;
+	// Short lock: the prefetch queue publishes under the same mutex, and compilation stays out.
+	Pipeline* slot = nullptr;
+	{
+		std::scoped_lock lock(m_pipeline_mutex);
+		auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
+		if (!inserted) {
+			return iter->second;
+		}
+		slot = &iter->second;
 	}
+	auto& pipeline = *slot;
 
 	if (graphics_debug_dump_enabled()) {
 		ShaderDbgDumpInputInfo(input_info);
@@ -1423,5 +1451,141 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 	CheckpointDriverCache();
 
 	return pipeline;
+}
+
+size_t PipelineCache::PrefetchQueue::WorkerLimit() {
+	return std::clamp<size_t>(std::thread::hardware_concurrency(), 1, MaxWorkers);
+}
+
+void PipelineCache::PrefetchQueue::StartWorkerLocked() {
+	m_workers.push_back(std::make_unique<Worker>());
+	auto* worker   = m_workers.back().get();
+	worker->thread = std::thread([this, worker] { WorkerLoop(*worker); });
+}
+
+void PipelineCache::PrefetchQueue::EnqueueCompute(const ShaderModule& module) {
+	// A build without a driver cache cannot create pipelines.
+	if (m_cache.m_driver_cache == nullptr) {
+		return;
+	}
+	{
+		std::scoped_lock lock(m_cache.m_pipeline_mutex);
+		if (m_cache.m_compute_pipelines.contains(module.id)) {
+			return;
+		}
+	}
+	std::vector<std::unique_ptr<Worker>> retired;
+	bool                                 dropped = false;
+	{
+		std::scoped_lock lock(m_mutex);
+		if (m_stopping || !m_requested.insert(module.id).second) {
+			return;
+		}
+		if (m_jobs.size() >= MaxJobs) {
+			// A later lookahead may still find room once the workers drain the queue.
+			m_requested.erase(module.id);
+			dropped       = !m_full_logged;
+			m_full_logged = true;
+		} else {
+			m_jobs.push(module);
+			// Workers that already timed out are joined outside the lock.
+			for (auto iter = m_workers.begin(); iter != m_workers.end();) {
+				if (!(*iter)->finished) {
+					++iter;
+					continue;
+				}
+				retired.push_back(std::move(*iter));
+				iter = m_workers.erase(iter);
+			}
+			// More queued jobs than workers: start one per extra job, up to the host limit.
+			const auto limit = WorkerLimit();
+			while (m_jobs.size() > m_workers.size() && m_workers.size() < limit) {
+				StartWorkerLocked();
+			}
+		}
+	}
+	for (auto& worker: retired) {
+		if (worker->thread.joinable()) {
+			worker->thread.join();
+		}
+	}
+	if (dropped) {
+		PipelineCacheLog(
+		    "PSO prefetch: compile queue is full ({} jobs); dropping compute pipeline 0x{:016x}",
+		    MaxJobs, module.id);
+		return;
+	}
+	m_ready.notify_all();
+}
+
+void PipelineCache::PrefetchQueue::WorkerLoop(Worker& worker) {
+	for (;;) {
+		ShaderModule module;
+		{
+			std::unique_lock lock(m_mutex);
+			// The timeout is only observed under the lock, so a job that arrives meanwhile is
+			// either taken by this worker or reaped by the enqueue that starts another.
+			if (!m_ready.wait_for(lock, IdleTimeout,
+			                      [this] { return m_stopping || !m_jobs.empty(); }) ||
+			    m_stopping || m_jobs.empty()) {
+				worker.finished = true;
+				break;
+			}
+			module = std::move(m_jobs.front());
+			m_jobs.pop();
+		}
+		Compile(module);
+	}
+}
+
+void PipelineCache::PrefetchQueue::Compile(const ShaderModule& module) {
+	if (m_cache.m_driver_cache == nullptr) {
+		return;
+	}
+	Pipeline pipeline;
+	// Speculative compiles report a driver failure instead of aborting the emulator.
+	if (!CreatePipelineInternal(m_cache.m_graphics, pipeline, module, m_cache.m_driver_cache,
+	                            true)) {
+		m_cache.DestroyPipeline(pipeline);
+		static std::atomic<uint32_t> failures = 0;
+		if (failures.fetch_add(1, std::memory_order_relaxed) < MaxPrefetchLogs) {
+			PipelineCacheLog("PSO prefetch: compute pipeline 0x{:016x} failed", module.id);
+		}
+		return;
+	}
+	bool published = false;
+	{
+		std::scoped_lock lock(m_cache.m_pipeline_mutex);
+		if (!m_cache.m_compute_pipelines.contains(module.id)) {
+			m_cache.m_compute_pipelines.emplace(module.id, std::move(pipeline));
+			published = true;
+		}
+	}
+	if (!published) {
+		// The render path created the pipeline while the job compiled.
+		m_cache.DestroyPipeline(pipeline);
+		return;
+	}
+	static std::atomic<uint32_t> compiled = 0;
+	if (compiled.fetch_add(1, std::memory_order_relaxed) < MaxPrefetchLogs) {
+		PipelineCacheLog("PSO prefetch: compute pipeline 0x{:016x} compiled", module.id);
+	}
+}
+
+void PipelineCache::PrefetchQueue::Stop() {
+	std::vector<std::unique_ptr<Worker>> workers;
+	std::queue<ShaderModule>             jobs;
+	{
+		std::scoped_lock lock(m_mutex);
+		m_stopping = true;
+		m_jobs.swap(jobs);
+		workers.swap(m_workers);
+	}
+	m_ready.notify_all();
+	for (auto& worker: workers) {
+		if (worker->thread.joinable()) {
+			worker->thread.join();
+		}
+	}
 }
 } // namespace Libs::Graphics

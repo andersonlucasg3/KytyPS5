@@ -162,6 +162,21 @@ bool PipelinePrefetchEnabled() {
 	return enabled;
 }
 
+bool PipelinePrefetchCompileEnabled() {
+	static const bool enabled = [] {
+		if (!PipelinePrefetchEnabled()) {
+			return false;
+		}
+		const char* value = std::getenv("KYTY_PREFETCH_COMPILE");
+		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+			return false;
+		}
+		LOGF("GPU: pipeline prefetch compilation enabled (KYTY_PREFETCH_COMPILE=%s)\n", value);
+		return true;
+	}();
+	return enabled;
+}
+
 bool IsPipelinePrefetchOpcode(uint32_t opcode) {
 	return IsDrawOpcode(opcode) || IsDispatchOpcode(opcode);
 }

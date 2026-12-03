@@ -8,6 +8,10 @@ namespace Libs::Graphics {
 // KYTY_PREFETCH_PIPELINES: reads the environment once. Off unless set to a nonzero value.
 bool PipelinePrefetchEnabled();
 
+// KYTY_PREFETCH_COMPILE: compiles the pipelines of future dispatches on worker threads. Reads
+// the environment once and has no effect unless KYTY_PREFETCH_PIPELINES is on.
+bool PipelinePrefetchCompileEnabled();
+
 // Draw and dispatch opcodes that can trigger a lookahead scan.
 bool IsPipelinePrefetchOpcode(uint32_t opcode);
 

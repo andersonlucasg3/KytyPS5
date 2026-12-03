@@ -26,6 +26,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -268,6 +269,47 @@ private:
 
 	using ModuleMap = std::unordered_map<uint64_t, const ShaderModule*>;
 
+	// Compiles the pipelines of future dispatches away from the render thread. A job copies the
+	// module, whose objects stay alive until this cache is destroyed.
+	class PrefetchQueue {
+	public:
+		explicit PrefetchQueue(PipelineCache& cache): m_cache(cache) {}
+		~PrefetchQueue() { Stop(); }
+		KYTY_CLASS_NO_COPY(PrefetchQueue);
+		// Queues the compute pipeline of `module`, once per module id.
+		void EnqueueCompute(const ShaderModule& module);
+		// Drops the queued jobs, wakes the workers and joins them.
+		void Stop();
+
+	private:
+		// A worker that finds no job for this long exits; the next job starts another.
+		static constexpr auto   IdleTimeout = std::chrono::seconds {2};
+		static constexpr size_t MaxJobs     = 128;
+		static constexpr size_t MaxWorkers  = 8;
+
+		struct Worker {
+			std::thread thread;
+			// Set under m_mutex before the thread exits, so a later enqueue reaps it.
+			bool finished = false;
+		};
+
+		[[nodiscard]] static size_t WorkerLimit();
+		// Requires m_mutex.
+		void StartWorkerLocked();
+		void WorkerLoop(Worker& worker);
+		void Compile(const ShaderModule& module);
+
+		PipelineCache&                       m_cache;
+		std::mutex                           m_mutex;
+		std::condition_variable              m_ready;
+		std::queue<ShaderModule>             m_jobs;
+		// Every module id queued once; a pipeline that fails to compile is not retried.
+		std::unordered_set<uint64_t>         m_requested;
+		std::vector<std::unique_ptr<Worker>> m_workers;
+		bool                                 m_stopping    = false;
+		bool                                 m_full_logged = false;
+	};
+
 	GraphicContext&                        m_graphics;
 	ShaderRecompiler::IR::ImageHeapSource* m_image_heap;
 	std::unordered_map<ProgramKey, Program, ProgramKeyHash> m_program_cache;
@@ -281,8 +323,13 @@ private:
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
+	// Guards both pipeline maps; the prefetch queue publishes under it. Never held while a
+	// pipeline is compiled.
+	std::mutex m_pipeline_mutex;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
+	// Declared last, so its workers stop before the pipelines and modules they use go away.
+	PrefetchQueue m_prefetch;
 
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
@@ -292,6 +339,8 @@ private:
 	                            ShaderRecompiler::TranslateResult      translated,
 	                            ShaderRecompiler::IR::PushData::Window push_data);
 	void InitializeDriverCache();
+	// Destroys the pipeline and the layouts it owns.
+	void DestroyPipeline(Pipeline& pipeline);
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();
 	void WriteDriverCache() const;
@@ -328,8 +377,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache                          driver_cache);
-void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                            const ShaderModule& module, vk::PipelineCache driver_cache);
+bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                            const ShaderModule& module, vk::PipelineCache driver_cache,
+                            bool allow_failure = false);
 
 } // namespace Libs::Graphics
 
