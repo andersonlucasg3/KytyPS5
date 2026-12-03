@@ -1,0 +1,388 @@
+#include "graphics/guest_gpu/command_processor/pipelinePrefetch.h"
+
+#include "common/assert.h"
+#include "common/logging/log.h"
+#include "common/threads.h"
+#include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
+#include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
+#include "libs/agc.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <span>
+#include <unordered_set>
+#include <utility>
+#include <xxhash.h>
+
+namespace Libs::Graphics {
+
+namespace {
+
+constexpr uint32_t LookaheadWindowDwords = 512;
+constexpr uint32_t LookaheadWindowEvents = 8;
+constexpr uint32_t MaxSkipLogs           = 64;
+
+bool IsDrawOpcode(uint32_t opcode) {
+	switch (opcode) {
+		case Pm4::IT_DRAW_INDIRECT:
+		case Pm4::IT_DRAW_INDEX_INDIRECT:
+		case Pm4::IT_DRAW_INDEX_2:
+		case Pm4::IT_DRAW_INDIRECT_MULTI:
+		case Pm4::IT_DRAW_INDEX_AUTO:
+		case Pm4::IT_DRAW_INDEX_OFFSET_2:
+		case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI:
+		case Pm4::IT_DRAW_INDEX_MULTI_INST: return true;
+		default: return false;
+	}
+}
+
+bool IsDispatchOpcode(uint32_t opcode) {
+	return opcode == Pm4::IT_DISPATCH_DIRECT || opcode == Pm4::IT_DISPATCH_INDIRECT;
+}
+
+// Packets that make later execution depend on the guest or that have side effects.
+bool IsLookaheadStopOpcode(uint32_t opcode) {
+	switch (opcode) {
+		case Pm4::IT_INDIRECT_BUFFER:
+		case Pm4::IT_COND_EXEC:
+		case Pm4::IT_WAIT_REG_MEM:
+		case Pm4::IT_WAIT_REG_MEM_64:
+		case Pm4::IT_WRITE_DATA:
+		case Pm4::IT_EVENT_WRITE:
+		case Pm4::IT_RELEASE_MEM:
+		case Pm4::IT_MEM_SEMAPHORE:
+		case Pm4::IT_DMA_DATA:
+		case Pm4::IT_COPY_DATA:
+		case Pm4::IT_CLEAR_STATE:
+		case Pm4::IT_REWIND:
+		case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
+		case Pm4::IT_SET_SH_REG_INDIRECT:
+		case Pm4::IT_SET_UCONFIG_REG_INDIRECT:
+		case Pm4::IT_SET_PREDICATION:
+		case Pm4::IT_ACQUIRE_MEM:
+		case Pm4::IT_GET_LOD_STATS:
+		case Pm4::IT_SET_CONFIG_REG:
+		case Pm4::IT_SET_QUEUE_REG:
+		case Pm4::IT_CONTEXT_CONTROL:
+		case Pm4::IT_SURFACE_SYNC:
+		case Pm4::IT_CP_DMA:
+		case Pm4::IT_DISPATCH_DRAW: return true;
+		default: return false;
+	}
+}
+
+// Mirrors graphicsRun.cpp: IndirectDrawOffsets. False when the GPU cannot read the records and
+// the real path writes their offsets into the shader's user SGPRs.
+bool LookaheadIndirectOffsets(const IndirectDrawRegisters& registers,
+                              ShaderIndirectOffsets&       offsets) {
+	offsets = {};
+	if (registers.index_offset != Pm4::SH_NOP || registers.draw_index != Pm4::SH_NOP) {
+		return false;
+	}
+	for (const auto [location, slot]: {std::pair {registers.vertex_offset, &offsets.vertex},
+	                                   std::pair {registers.instance_offset, &offsets.instance}}) {
+		if (location == Pm4::SH_NOP) {
+			continue;
+		}
+		const uint32_t index = location - Pm4::SPI_SHADER_USER_DATA_GS_0;
+		if (index >= HW::UserSgprInfo::SGPRS_MAX) {
+			return false;
+		}
+		*slot = static_cast<uint8_t>(index);
+	}
+	return true;
+}
+
+void LogGraphicsKey(const GraphicsPipelineKey& key) {
+	const auto hash = XXH3_64bits(&key, sizeof(key));
+
+	static std::unordered_set<uint64_t> logged;
+	if (!logged.insert(hash).second) {
+		return;
+	}
+	LOGF("PSO prefetch: graphics key=0x%016" PRIx64 " stages=(0x%016" PRIx64 ",0x%016" PRIx64
+	     ",0x%016" PRIx64 ",0x%016" PRIx64 ")"
+	     " colors=%" PRIu32 " depth=0x%08" PRIx32 " samples=%" PRIu32 " topology=%" PRIu32 "\n",
+	     hash, key.stage_ids[0], key.stage_ids[1], key.stage_ids[2], key.stage_ids[3],
+	     key.rendering.color_count, static_cast<uint32_t>(key.rendering.depth_format),
+	     key.static_params.samples, static_cast<uint32_t>(key.static_params.topology));
+}
+
+void LogComputeKey(uint64_t id, uint32_t group_x, uint32_t group_y, uint32_t group_z,
+                   bool use_thread_dimensions) {
+	static std::unordered_set<uint64_t> logged;
+	if (!logged.insert(id).second) {
+		return;
+	}
+	LOGF("PSO prefetch: compute id=0x%016" PRIx64 " groups=%" PRIu32 "x%" PRIu32 "x%" PRIu32
+	     " thread_dimensions=%u\n",
+	     id, group_x, group_y, group_z, static_cast<uint32_t>(use_thread_dimensions));
+}
+
+void LogSkip(const char* kind, const char* reason) {
+	static uint32_t skipped = 0;
+	if (skipped >= MaxSkipLogs) {
+		return;
+	}
+	skipped++;
+	LOGF("PSO prefetch: skipped %s: %s\n", kind, reason != nullptr ? reason : "unsupported state");
+}
+
+// A UCONFIG packet may carry a flip, a queue reset or an AGC control block instead of a
+// register write. Those change execution, so the scan stops before them.
+bool IsUserDataControlPacket(const CommandProcessor& cp, uint32_t cmd_id, const uint32_t* payload) {
+	if ((KYTY_PM4_R(cmd_id) != 1u && !cp.IsAsyncComputeQueue()) ||
+	    payload[0] != Pm4::SQ_THREAD_TRACE_USERDATA_2) {
+		return false;
+	}
+	switch (payload[1] & 0xff000000u) {
+		case Pm4::USERDATA_TAG_FLIP:
+		case Pm4::USERDATA_TAG_WAIT_FLIP_DONE:
+		case Pm4::USERDATA_TAG_RESET_QUEUE: return true;
+		default: break;
+	}
+	return Agc::AgcIsInternalDataPacket(cmd_id, payload);
+}
+
+} // namespace
+
+bool PipelinePrefetchEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PREFETCH_PIPELINES");
+		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+			return false;
+		}
+		LOGF("GPU: pipeline prefetch lookahead enabled (KYTY_PREFETCH_PIPELINES=%s)\n", value);
+		return true;
+	}();
+	return enabled;
+}
+
+bool IsPipelinePrefetchOpcode(uint32_t opcode) {
+	return IsDrawOpcode(opcode) || IsDispatchOpcode(opcode);
+}
+
+void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uint32_t offset_dw) {
+	if (commands.empty() || offset_dw >= commands.size()) {
+		return;
+	}
+	const auto total_dw   = static_cast<uint32_t>(commands.size());
+	const auto first_size = Pm4::PacketSizeDw(commands[offset_dw]);
+	if (first_size > total_dw - offset_dw) {
+		return;
+	}
+	offset_dw += first_size;
+
+	CommandProcessor sim(m_renderer, m_interrupt_event_id);
+	sim.GetCtx()                           = m_ctx;
+	sim.GetUcfg()                          = m_ucfg;
+	sim.GetShCtx()                         = m_sh_ctx;
+	sim.m_index_type_and_size              = m_index_type_and_size;
+	sim.m_index_buffer_size                = m_index_buffer_size;
+	sim.m_index_base_addr                  = m_index_base_addr;
+	sim.m_draw_indirect_args_base_addr     = m_draw_indirect_args_base_addr;
+	sim.m_dispatch_indirect_args_base_addr = m_dispatch_indirect_args_base_addr;
+	sim.m_num_instances                    = m_num_instances;
+	sim.m_num_instances_addr               = m_num_instances_addr;
+
+	Common::LockGuard lock(m_renderer.GetMutex());
+
+	uint32_t scanned = 0;
+	uint32_t events  = 0;
+	while (offset_dw < total_dw && scanned < LookaheadWindowDwords &&
+	       events < LookaheadWindowEvents) {
+		const auto header    = commands[offset_dw];
+		const auto remaining = total_dw - offset_dw;
+		const auto packet_dw = Pm4::PacketSizeDw(header);
+		if (header == 0x80000000u || packet_dw == 1u) {
+			offset_dw++;
+			scanned++;
+			continue;
+		}
+		if (remaining < 2 || packet_dw > remaining || (header & 1u) != 0) {
+			return;
+		}
+		const auto  opcode   = (header >> 8u) & 0xffu;
+		const auto  cmd_id   = header & ~1u;
+		const auto* payload  = commands.data() + offset_dw + 1;
+		uint32_t    consumed = packet_dw;
+		bool        stop     = false;
+
+		if (opcode == Pm4::IT_NOP) {
+			const auto r = KYTY_PM4_R(cmd_id);
+			if (r != Pm4::R_ZERO && r != Pm4::R_PUSH_MARKER && r != Pm4::R_POP_MARKER) {
+				return;
+			}
+		} else if (opcode == Pm4::IT_SET_CONTEXT_REG || opcode == Pm4::IT_SET_SH_REG ||
+		           opcode == Pm4::IT_SET_UCONFIG_REG || opcode == Pm4::IT_SET_UCONFIG_REG_INDEX) {
+			if (opcode == Pm4::IT_SET_UCONFIG_REG || opcode == Pm4::IT_SET_UCONFIG_REG_INDEX) {
+				if (packet_dw < 3 || IsUserDataControlPacket(sim, cmd_id, payload)) {
+					return;
+				}
+			}
+			const auto handler = g_cp_op_func[opcode];
+			if (handler == nullptr) {
+				return;
+			}
+			consumed = handler(sim, cmd_id, payload, remaining, total_dw) + 1;
+			if (consumed > remaining) {
+				return;
+			}
+		} else if (opcode == Pm4::IT_SET_BASE || opcode == Pm4::IT_INDEX_TYPE ||
+		           opcode == Pm4::IT_INDEX_BUFFER_SIZE || opcode == Pm4::IT_INDEX_BASE ||
+		           opcode == Pm4::IT_NUM_INSTANCES) {
+			const auto handler = g_cp_op_func[opcode];
+			if (handler == nullptr) {
+				return;
+			}
+			consumed = handler(sim, cmd_id, payload, remaining, total_dw) + 1;
+			if (consumed > remaining) {
+				return;
+			}
+		} else if (opcode == Pm4::IT_PFP_SYNC_ME) {
+			// Orders the pipeline only; no render state changes.
+		} else if (IsDrawOpcode(opcode)) {
+			bool                  indexed        = true;
+			uint32_t              count          = 0;
+			uint32_t              instance_count = 1;
+			bool                  indirect       = false;
+			bool                  has_event      = true;
+			ShaderIndirectOffsets offsets;
+
+			switch (opcode) {
+				case Pm4::IT_DRAW_INDEX_2: {
+					if (cmd_id != 0xc0042700u) return;
+					count = payload[3];
+					break;
+				}
+				case Pm4::IT_DRAW_INDEX_OFFSET_2: {
+					if (cmd_id != 0xc0033500u) return;
+					count = payload[2];
+					break;
+				}
+				case Pm4::IT_DRAW_INDEX_MULTI_INST: {
+					if (cmd_id != 0xc0073a00u) return;
+					instance_count = payload[0] != 0 ? payload[0] : 1;
+					count          = payload[6];
+					break;
+				}
+				case Pm4::IT_DRAW_INDEX_AUTO: {
+					if (cmd_id != 0xc0012d00u) return;
+					indexed = false;
+					count   = payload[0];
+					break;
+				}
+				case Pm4::IT_DRAW_INDIRECT:
+				case Pm4::IT_DRAW_INDEX_INDIRECT: {
+					indexed = opcode == Pm4::IT_DRAW_INDEX_INDIRECT;
+					if (cmd_id != (indexed ? 0xc0032500u : 0xc0032400u)) return;
+					const auto draw_initiator = payload[3];
+					if ((draw_initiator & ~0x20u) != (indexed ? 0u : 2u) ||
+					    sim.m_draw_indirect_args_base_addr == 0) {
+						return;
+					}
+					const IndirectDrawRegisters registers {
+					    payload[1] & 0xffffu, payload[2] & 0xffffu,
+					    indexed && (payload[2] & (1u << 28u)) != 0 ? payload[1] >> 16u
+					                                               : Pm4::SH_NOP,
+					    Pm4::SH_NOP};
+					indirect = LookaheadIndirectOffsets(registers, offsets);
+					count    = 1;
+					// The record offsets are unknown; the draw's fallback may also patch the
+					// shader's user SGPRs, so the scan does not model later state.
+					stop = true;
+					break;
+				}
+				case Pm4::IT_DRAW_INDIRECT_MULTI:
+				case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI: {
+					indexed = opcode == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI;
+					if (cmd_id != (indexed ? 0xc0083800u : 0xc0082c00u)) return;
+					if (payload[4] == 0) {
+						// The packet's count bound is zero, so it draws nothing.
+						has_event = false;
+						break;
+					}
+					if (sim.m_draw_indirect_args_base_addr == 0) {
+						return;
+					}
+					const IndirectDrawRegisters registers {
+					    payload[1] & 0xffffu, payload[2] & 0xffffu,
+					    indexed && (payload[3] & (1u << 28u)) != 0 ? payload[1] >> 16u
+					                                               : Pm4::SH_NOP,
+					    (payload[3] >> 31u) != 0 ? payload[3] & 0xffffu : Pm4::SH_NOP};
+					indirect = LookaheadIndirectOffsets(registers, offsets);
+					count    = 1;
+					stop     = true;
+					break;
+				}
+				default: return;
+			}
+
+			if (!has_event) {
+				offset_dw += consumed;
+				scanned += consumed;
+				continue;
+			}
+			events++;
+			const char* reason = nullptr;
+			const auto  key    = m_renderer.GetPipelineCache().LookaheadGraphicsPipeline(
+			    sim.GetCtx(), sim.GetUcfg(), sim.GetShCtx(), count, instance_count, indirect,
+			    offsets, &reason);
+			if (!key) {
+				LogSkip(indexed ? "future indexed draw" : "future auto draw", reason);
+			} else {
+				LogGraphicsKey(*key);
+			}
+		} else if (IsDispatchOpcode(opcode)) {
+			if (opcode == Pm4::IT_DISPATCH_DIRECT) {
+				if (cmd_id != 0xc0031500u) return;
+				const auto mode = payload[3];
+				sim.GetShCtx().SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+				events++;
+				const bool use_thread_dimensions =
+				    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
+				const char* reason = nullptr;
+				const auto  id     = m_renderer.GetPipelineCache().LookaheadComputePipelineId(
+				    sim.GetShCtx().GetCs(), sim.IsAsyncComputeQueue(), payload[0], payload[1],
+				    payload[2], use_thread_dimensions, &reason);
+				if (!id) {
+					LogSkip("future dispatch", reason);
+				} else {
+					LogComputeKey(*id, payload[0], payload[1], payload[2], use_thread_dimensions);
+				}
+			} else {
+				uint32_t mode = 0;
+				if (cmd_id == 0xc0011600u) {
+					if (sim.GetDispatchIndirectArgsBaseAddress() == 0) {
+						return;
+					}
+					mode = payload[1];
+				} else if (cmd_id == 0xc0021600u) {
+					mode = payload[2];
+				} else {
+					return;
+				}
+				// The groups come from guest memory at draw time; only the wave size is static.
+				sim.GetShCtx().SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+				events++;
+				LogSkip("future dispatch", "indirect dispatch arguments");
+			}
+		} else if (IsLookaheadStopOpcode(opcode)) {
+			return;
+		} else {
+			return;
+		}
+
+		offset_dw += consumed;
+		scanned += consumed;
+		if (stop) {
+			return;
+		}
+	}
+}
+
+} // namespace Libs::Graphics

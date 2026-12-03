@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -576,13 +577,18 @@ void PipelineCache::WriteDriverCache() const {
 }
 
 void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state) {
-	const auto& context           = command.GetRegisters();
-	const auto& user_config       = command.GetUserConfig();
-	const auto& sh                = context.GetShaderRegisters();
-	const auto& vertex_regs       = command.GetShaders().GetVs();
-	const auto& pixel_regs        = command.GetShaders().GetPs();
-	auto&       vertex_info       = state.vertex_info;
-	auto&       pixel_info        = state.ps_input_info;
+	GetGraphicsPrograms(command.GetRegisters(), command.GetUserConfig(), command.GetShaders(),
+	                    state);
+}
+
+void PipelineCache::GetGraphicsPrograms(const HW::Context&    context,
+                                        const HW::UserConfig& user_config,
+                                        const HW::Shader& shaders, DrawRenderState& state) {
+	const auto& sh                  = context.GetShaderRegisters();
+	const auto& vertex_regs         = shaders.GetVs();
+	const auto& pixel_regs          = shaders.GetPs();
+	auto&       vertex_info         = state.vertex_info;
+	auto&       pixel_info          = state.ps_input_info;
 	const bool  object_primitive_id = context.HasObjectPrimitiveIdOutput();
 	const auto  write_mask          = context.GetRenderTargetMask() & sh.m_cbShaderMask;
 	uint32_t    color_output_mask   = object_primitive_id ? 1u << 7u : 0;
@@ -822,18 +828,369 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	return module;
 }
 
-PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
-                                                            const DrawRenderState& state,
-                                                            const DrawTargets&     targets) {
+namespace {
+
+enum class LookaheadTargetStatus { Absent, Present, Unsupported };
+
+// The register-derived part of RenderExecutor::ResolveRenderColorTarget that the pipeline key
+// depends on. Image and resolve-cache state stays out of the lookahead.
+LookaheadTargetStatus LookaheadColorTarget(const GraphicContext& graphics, const HW::Context& ctx,
+                                           uint32_t slot, RenderColorInfo& target) {
+	const auto& rt   = ctx.GetRenderTarget(slot);
+	auto        mask = render_target_mask_slot(ctx.GetRenderTargetMask(), slot);
+
+	target             = {};
+	target.target_slot = slot;
+	if (rt.base.addr == 0 || mask == 0) {
+		return LookaheadTargetStatus::Absent;
+	}
+	const auto samples          = render_sample_count(rt.attrib.num_fragments);
+	const bool approximate_eqaa = rt.attrib.num_samples == 2 && rt.attrib.num_fragments == 1;
+	if (samples == 0 || (rt.attrib.num_samples != rt.attrib.num_fragments && !approximate_eqaa)) {
+		return LookaheadTargetStatus::Unsupported;
+	}
+	const uint32_t levels = rt.attrib2.num_mip_levels + 1u;
+	const bool     volume = rt.attrib3.dimension == 2u;
+	const bool     is_1d  = rt.attrib3.dimension == 0u;
+	if (rt.attrib3.dimension > 2u || (is_1d && rt.attrib2.height != 0) ||
+	    (!volume && rt.attrib3.depth != 0) || (is_1d && samples != 1) || (volume && samples != 1)) {
+		return LookaheadTargetStatus::Unsupported;
+	}
+	const uint32_t depth = volume ? rt.attrib3.depth + 1u : 1u;
+	const uint32_t last_layer =
+	    volume ? std::min(rt.view.last_array_slice_index,
+	                      std::max(depth >> rt.view.current_mip_level, 1u) - 1u)
+	           : rt.view.last_array_slice_index;
+	if (rt.view.base_array_slice_index > last_layer || rt.view.current_mip_level >= levels) {
+		return LookaheadTargetStatus::Unsupported;
+	}
+	const auto target_format = TextureGetRenderTargetFormat(
+	    graphics, rt.info.format, rt.info.channel_type, rt.info.channel_order);
+	if (target_format.bytes_per_element == 0) {
+		return LookaheadTargetStatus::Unsupported;
+	}
+	target.desc.info.pixel_format = target_format.format;
+	target.desc.info.guest_format = target_format.guest_format;
+	target.desc.info.samples      = samples;
+	target.desc.view_info.format  = target_format.format;
+	target.export_mapping         = target_format.export_mapping;
+	return LookaheadTargetStatus::Present;
+}
+
+// The register-derived part of RenderExecutor::ResolveRenderDepthTarget that the pipeline key
+// depends on: activity, host format and samples.
+LookaheadTargetStatus LookaheadDepthTarget(const GraphicContext& graphics, const HW::Context& ctx,
+                                           RenderDepthInfo& target) {
+	target         = {};
+	const auto& z  = ctx.GetDepthRenderTarget();
+	const auto& rc = ctx.GetRenderControl();
+	const auto& dc = ctx.GetDepthControl();
+
+	const bool has_depth   = z.z_info.format != Prospero::DepthFormat::kInvalid;
+	const bool has_stencil = z.stencil_info.format != Prospero::StencilFormat::kInvalid;
+	const bool depth_active =
+	    has_depth &&
+	    (dc.z_enable || dc.depth_bounds_enable || rc.depth_clear_enable || rc.copy_depth_to_color ||
+	     (rc.depth_compress_disable && z.z_info.htile_acceleration));
+	const bool stencil_active =
+	    has_stencil && (dc.stencil_enable || rc.stencil_clear_enable || rc.copy_stencil_to_color);
+	if (!depth_active && !stencil_active) {
+		return LookaheadTargetStatus::Absent;
+	}
+	if (rc.copy_stencil_to_color || dc.zfunc > static_cast<uint8_t>(vk::CompareOp::eAlways) ||
+	    (has_depth && !z.depth_view.depth_write_disable &&
+	     z.z_write_base_addr != z.z_read_base_addr) ||
+	    (has_stencil && !z.depth_view.stencil_write_disable &&
+	     z.stencil_write_base_addr != z.stencil_read_base_addr)) {
+		return LookaheadTargetStatus::Unsupported;
+	}
+	if (rc.copy_depth_to_color &&
+	    (z.z_info.num_samples != 0 || rc.copy_sample != 0 ||
+	     z.z_info.format != Prospero::DepthFormat::kZ32F || dc.z_enable || dc.z_write_enable ||
+	     dc.depth_bounds_enable || dc.stencil_enable || rc.depth_clear_enable ||
+	     rc.stencil_clear_enable)) {
+		return LookaheadTargetStatus::Unsupported;
+	}
+	if (!z.z_info.HasValidTextureCompatibility() ||
+	    !z.stencil_info.HasValidTextureCompatibility()) {
+		return LookaheadTargetStatus::Unsupported;
+	}
+	if (z.z_info.max_mip_level != 0 || z.shading_rate_encoding > 1 ||
+	    (z.shading_rate_encoding != 0 && !z.z_info.htile_acceleration) ||
+	    (has_depth && (z.z_read_base_addr == 0 || (z.z_read_base_addr & 0xffffu) != 0)) ||
+	    (has_stencil &&
+	     (z.stencil_info.format != Prospero::StencilFormat::k8UInt ||
+	      z.stencil_read_base_addr == 0 || (z.stencil_read_base_addr & 0xffffu) != 0)) ||
+	    (z.z_info.htile_acceleration &&
+	     (z.htile_data_base_addr == 0 || (z.htile_data_base_addr & 0x7fffu) != 0)) ||
+	    !z.size.valid) {
+		return LookaheadTargetStatus::Unsupported;
+	}
+	const auto samples = render_sample_count(z.z_info.num_samples);
+	if (samples == 0) {
+		return LookaheadTargetStatus::Unsupported;
+	}
+	const auto* policy = FindDepthFormatPolicy(z.z_info.format);
+	if (policy == nullptr) {
+		return LookaheadTargetStatus::Unsupported;
+	}
+	const auto format = ResolveHostDepthAttachmentFormat(graphics, *policy, has_stencil, samples);
+	if (format == vk::Format::eUndefined) {
+		return LookaheadTargetStatus::Unsupported;
+	}
+	target.desc.info.samples     = samples;
+	target.desc.view_info.format = format;
+	target.desc.view_info.aspect = ImageAspectMask(format);
+	return LookaheadTargetStatus::Present;
+}
+
+} // namespace
+
+std::optional<GraphicsPipelineKey> PipelineCache::LookaheadGraphicsPipeline(
+    const HW::Context& context, const HW::UserConfig& user_config, const HW::Shader& shaders,
+    uint32_t count, uint32_t instance_count, bool indirect,
+    const ShaderIndirectOffsets& indirect_offsets, const char** skip_reason) {
+	const auto skip = [skip_reason](const char* reason) -> std::optional<GraphicsPipelineKey> {
+		if (skip_reason != nullptr) {
+			*skip_reason = reason;
+		}
+		return std::nullopt;
+	};
+
+	// RenderExecutor::DrawIndex/DrawAuto skip these draws before preparing state.
+	if (!indirect && (count == 0 || instance_count == 0)) {
+		return skip("zero-sized draw");
+	}
+
+	// ConsumeMetadataColorOperation, DepthStencilCopy and ResolveColorTargets consume the draw
+	// instead of preparing pipeline state.
+	const auto color_mode = context.GetColorControl().mode;
+	switch (color_mode) {
+		case 0: {
+			const auto& z          = context.GetDepthRenderTarget();
+			const auto& override   = context.GetDepthRenderOverride();
+			const bool  depth_copy = override.force_z_dirty && override.force_z_valid &&
+			                         z.z_info.format != Prospero::DepthFormat::kInvalid &&
+			                         z.z_read_base_addr != 0 && z.z_write_base_addr != 0 &&
+			                         z.z_read_base_addr != z.z_write_base_addr;
+			const bool  stencil_copy =
+			    override.force_stencil_dirty && override.force_stencil_valid &&
+			    z.stencil_info.format != Prospero::StencilFormat::kInvalid &&
+			    z.stencil_read_base_addr != 0 && z.stencil_write_base_addr != 0 &&
+			    z.stencil_read_base_addr != z.stencil_write_base_addr;
+			if (depth_copy || stencil_copy) {
+				return skip("depth/stencil copy draw");
+			}
+			break;
+		}
+		case 2:
+		case 5:
+		case 6: return skip("metadata color operation");
+		case 3:
+			if (context.GetRenderTarget(0).base.addr != 0 &&
+			    context.GetRenderTarget(1).base.addr != 0) {
+				return skip("color resolve draw");
+			}
+			break;
+		default: break;
+	}
+	if (shaders.GetVs().es_regs.data_addr == 0) {
+		return skip("no vertex shader");
+	}
+	vk::PrimitiveTopology topology {};
+	if (!GetDrawTopology(user_config, topology)) {
+		return skip("unsupported primitive type");
+	}
+	const auto restart_control = user_config.GetPrimitiveResetControl();
+	if ((restart_control & ~0x3u) != 0) {
+		return skip("unsupported primitive reset control");
+	}
+	switch (user_config.GetPrimType()) {
+		case Prospero::PrimitiveType::kLineStrip:
+		case Prospero::PrimitiveType::kTriFan:
+		case Prospero::PrimitiveType::kTriStrip:
+			// ResolvePrimitiveRestart may enable restart from the index buffer; the lookahead
+			// does not read it, so a key derived here could differ from the draw's.
+			if ((restart_control & 0x1u) != 0) {
+				return skip("primitive restart index buffer");
+			}
+			break;
+		default: break;
+	}
+
+	DrawRenderState state {};
+	state.topology                 = topology;
+	state.indirect_offsets         = indirect_offsets;
+	state.indirect_draw            = indirect;
+	state.primitive_restart_enable = false;
+	GetGraphicsPrograms(context, user_config, shaders, state);
+	if (state.vertex_info[0].stage.module == nullptr) {
+		return skip("draw without a vertex program");
+	}
+	for (uint32_t i = 0; i < (state.vertex_info[1].stage.module != nullptr ? 3u : 1u); i++) {
+		if (state.vertex_info[i].stage.module == nullptr) {
+			return skip("draw without a tessellation program");
+		}
+	}
+	if (state.ps_active && state.ps_input_info.stage.module == nullptr) {
+		return skip("draw without a pixel program");
+	}
+	if (indirect && (!state.vertex_info[0].indirect_draw ||
+	                 user_config.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy)) {
+		// ResolveDrawEmit would fall back to reading the records on the CPU, which patches the
+		// shader's user SGPRs; the lookahead does not model that path.
+		return skip("indirect records need CPU offsets");
+	}
+	// GetProgram binds the image heap; without the draw's BeginDraw its specialization can be
+	// stale, and the real draw would bind different heap state.
+	for (const auto& vertex_stage: state.VertexStages()) {
+		if (vertex_stage.stage.module->info.info.uses_image_heap) {
+			return skip("image heap specialization");
+		}
+	}
+	if (state.ps_active && state.ps_input_info.stage.module->info.info.uses_image_heap) {
+		return skip("image heap specialization");
+	}
+	// An empty screen scissor with no shader buffer writes rasterizes nothing.
+	const auto& viewport = context.GetScreenViewport();
+	if ((viewport.screen_scissor_right <= viewport.screen_scissor_left ||
+	     viewport.screen_scissor_bottom <= viewport.screen_scissor_top) &&
+	    std::ranges::none_of(state.VertexStages(), HasShaderBufferWrites,
+	                         &ShaderVertexInputInfo::stage)) {
+		return skip("empty screen scissor");
+	}
+
+	DrawTargets targets {};
+	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+		if ((state.mrt_mask & (1u << slot)) == 0) {
+			continue;
+		}
+		auto&      target = targets.colors[targets.color_count];
+		const auto status = LookaheadColorTarget(m_graphics, context, slot, target);
+		if (status == LookaheadTargetStatus::Unsupported) {
+			return skip("unsupported color target");
+		}
+		if (status == LookaheadTargetStatus::Present) {
+			targets.color_count++;
+		}
+	}
+	auto depth_status = LookaheadDepthTarget(m_graphics, context, targets.depth);
+	if (depth_status == LookaheadTargetStatus::Unsupported) {
+		return skip("unsupported depth target");
+	}
+	bool has_depth = depth_status == LookaheadTargetStatus::Present;
+
+	// Attachments whose sample count differs from the pass are dropped.
+	if (targets.color_count != 0) {
+		const auto pass_samples =
+		    has_depth ? targets.depth.desc.info.samples : targets.colors[0].desc.info.samples;
+		const bool mismatch = std::ranges::any_of(
+		    std::span {targets.colors, targets.color_count},
+		    [&](const RenderColorInfo& color) { return color.desc.info.samples != pass_samples; });
+		if (mismatch) {
+			const auto raster = render_sample_count(context.GetAaConfig().msaa_num_samples);
+			uint32_t   kept   = 0;
+			for (uint32_t i = 0; i < targets.color_count; i++) {
+				if (targets.colors[i].desc.info.samples == raster) {
+					targets.colors[kept++] = targets.colors[i];
+				}
+			}
+			targets.color_count = kept;
+			if (has_depth && targets.depth.desc.info.samples != raster) {
+				targets.depth = {};
+				has_depth     = false;
+			}
+		}
+	}
+	if (targets.color_count == 0 && !has_depth && !state.ps_active) {
+		return skip("no render targets");
+	}
+
+	// The key builder asserts these; a lookahead must skip instead of aborting the GPU.
+	uint32_t attachment_samples = 0;
+	for (uint32_t i = 0; i < targets.color_count; i++) {
+		if (attachment_samples == 0) {
+			attachment_samples = targets.colors[i].desc.info.samples;
+		} else if (attachment_samples != targets.colors[i].desc.info.samples) {
+			return skip("mixed color sample counts");
+		}
+	}
+	if (has_depth) {
+		if (attachment_samples == 0) {
+			attachment_samples = targets.depth.desc.info.samples;
+		} else if (attachment_samples != targets.depth.desc.info.samples) {
+			return skip("mixed color/depth sample counts");
+		}
+	}
+	if (attachment_samples == 0) {
+		attachment_samples     = render_sample_count(context.GetAaConfig().msaa_num_samples);
+		const auto sample_flag = vulkan_sample_count(attachment_samples);
+		if (attachment_samples == 0 || sample_flag == vk::SampleCountFlagBits {}) {
+			return skip("unsupported attachment sample count");
+		}
+		if (!static_cast<bool>(m_graphics.GetPhysicalDeviceProperties()
+		                           .limits.framebufferNoAttachmentsSampleCounts &
+		                       sample_flag)) {
+			return skip("unsupported attachment sample count");
+		}
+	}
+
+	return BuildGraphicsPipelineKey(m_graphics, context, user_config, state, targets);
+}
+
+std::optional<uint64_t>
+PipelineCache::LookaheadComputePipelineId(const HW::ComputeShaderInfo& regs, bool async_compute,
+                                          uint32_t group_x, uint32_t group_y, uint32_t group_z,
+                                          bool use_thread_dimensions, const char** skip_reason) {
+	const auto skip = [skip_reason](const char* reason) -> std::optional<uint64_t> {
+		if (skip_reason != nullptr) {
+			*skip_reason = reason;
+		}
+		return std::nullopt;
+	};
+	if (group_x == 0 || group_y == 0 || group_z == 0) {
+		return skip("zero-sized dispatch");
+	}
+	if (regs.cs_regs.data_addr == 0) {
+		return skip("no compute shader");
+	}
+	ShaderComputeInputInfo input_info {};
+	input_info.async_compute              = async_compute;
+	input_info.dispatch_thread_dimensions = use_thread_dimensions;
+	input_info.workgroup_counts[0]        = group_x;
+	input_info.workgroup_counts[1]        = group_y;
+	input_info.workgroup_counts[2]        = group_z;
+	if (use_thread_dimensions) {
+		const uint32_t group_sizes[] = {regs.cs_regs.num_thread_x, regs.cs_regs.num_thread_y,
+		                                regs.cs_regs.num_thread_z};
+		for (uint32_t axis = 0; axis < 3u; axis++) {
+			const auto size                   = std::max(group_sizes[axis], 1u);
+			const auto threads                = input_info.workgroup_counts[axis];
+			input_info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
+		}
+	}
+	if (GetComputeProgram(regs, input_info) == nullptr) {
+		return skip("unsupported compute program");
+	}
+	// GetProgram binds the image heap; without the dispatch's BeginDraw its specialization can
+	// be stale, and the real dispatch would bind different heap state.
+	if (input_info.stage.module->info.info.uses_image_heap) {
+		return skip("image heap specialization");
+	}
+	return input_info.stage.module->id;
+}
+
+GraphicsPipelineKey BuildGraphicsPipelineKey(const GraphicContext& graphics, const HW::Context& ctx,
+                                             const HW::UserConfig&  user_config,
+                                             const DrawRenderState& state,
+                                             const DrawTargets&     targets) {
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
 	const auto  vertex_info   = state.VertexStages();
 	const auto& ps_input_info = state.ps_input_info;
 	const auto& vs_input_info = vertex_info.front();
-	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Gfx)", profiler::colors::DeepOrangeA200);
-
-	const bool ps_active    = state.ps_active;
-	const bool tessellation = vertex_info.size() == 3;
+	const bool                         ps_active     = state.ps_active;
+	const bool                         tessellation  = vertex_info.size() == 3;
 	std::array<const ShaderModule*, 4> stages {};
 	for (uint32_t i = 0; i < vertex_info.size(); i++) {
 		stages[i] = vertex_info[i].stage.module;
@@ -843,8 +1200,6 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	}
 	const bool mesh        = stages[0]->info.stage == ShaderType::Mesh;
 	const auto color_count = targets.color_count;
-
-	auto&             ctx = command.GetRegisters();
 
 	const HW::ModeControl& mc = ctx.GetModeControl();
 
@@ -861,7 +1216,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		const auto slot = colors[i].target_slot;
 		EXIT_IF(slot >= RENDER_COLOR_ATTACHMENTS_MAX);
 		rendering.color_count = std::max(rendering.color_count, slot + 1);
-		EXIT_IF(!colors[i].image_id || colors[i].desc.view_info.format == vk::Format::eUndefined);
+		EXIT_IF(colors[i].desc.view_info.format == vk::Format::eUndefined);
 		static_params.color_mask[slot] = colors[i].export_mapping.ApplyMask(
 		    render_target_mask_slot(ctx.GetRenderTargetMask(), colors[i].target_slot));
 		if (colors[i].desc.info.guest_format == Prospero::BufferFormat::k11_11_10UNorm) {
@@ -922,8 +1277,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 			}
 		}
 	}
-	const bool with_depth =
-	    depth.desc.view_info.format != vk::Format::eUndefined && static_cast<bool>(depth.image_id);
+	const bool with_depth = depth.desc.view_info.format != vk::Format::eUndefined;
 	if (with_depth) {
 		const auto aspects       = depth.desc.view_info.aspect;
 		rendering.depth_format   = aspects & vk::ImageAspectFlagBits::eDepth
@@ -942,7 +1296,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	if (color_count == 0 && !with_depth) {
 		attachment_samples = render_sample_count(ctx.GetAaConfig().msaa_num_samples);
 		EXIT_IF(!static_cast<bool>(
-		    m_graphics.GetPhysicalDeviceProperties().limits.framebufferNoAttachmentsSampleCounts &
+		    graphics.GetPhysicalDeviceProperties().limits.framebufferNoAttachmentsSampleCounts &
 		    vulkan_sample_count(attachment_samples)));
 	}
 	EXIT_IF(attachment_samples == 0 ||
@@ -957,7 +1311,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	static_params.sample_shading_enable =
 	    ps_active && attachment_samples > 1 && ps_input_info.ps_sample_shading;
 	static_params.alpha_to_coverage_enable = ps_active && ctx.GetShaderRegisters().AlphaToMask();
-	const bool rect_list = Prospero::IsRectList(command.GetUserConfig().GetPrimType());
+	const bool rect_list                   = Prospero::IsRectList(user_config.GetPrimType());
 	static_params.provoking_vtx_last = mc.provoking_vtx_last;
 	static_params.polygon_mode =
 	    ResolvePolygonMode(mc, !rect_list && mc.cull_front, !rect_list && mc.cull_back);
@@ -991,6 +1345,34 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 			};
 		}
 	}
+
+	return key;
+}
+
+PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
+                                                            const DrawRenderState& state,
+                                                            const DrawTargets&     targets) {
+	const auto  vertex_info   = state.VertexStages();
+	const auto& ps_input_info = state.ps_input_info;
+	const auto& vs_input_info = vertex_info.front();
+	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Gfx)", profiler::colors::DeepOrangeA200);
+
+	const bool                         ps_active = state.ps_active;
+	std::array<const ShaderModule*, 4> stages {};
+	for (uint32_t i = 0; i < vertex_info.size(); i++) {
+		stages[i] = vertex_info[i].stage.module;
+	}
+	if (ps_active) {
+		stages[3] = ps_input_info.stage.module;
+	}
+	for (uint32_t i = 0; i < targets.color_count; i++) {
+		EXIT_IF(!targets.colors[i].image_id);
+	}
+	EXIT_IF(targets.depth.desc.view_info.format != vk::Format::eUndefined &&
+	        !targets.depth.image_id);
+
+	const auto key = BuildGraphicsPipelineKey(m_graphics, command.GetRegisters(),
+	                                          command.GetUserConfig(), state, targets);
 
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;

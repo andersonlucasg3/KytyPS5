@@ -11,6 +11,14 @@
 
 namespace Libs::Graphics {
 
+struct GraphicContext;
+
+// The host depth/stencil format that supports `samples`, or eUndefined. Register-driven, so the
+// pipeline lookahead can reuse the render path's choice without resolving images.
+[[nodiscard]] vk::Format ResolveHostDepthAttachmentFormat(const GraphicContext&    graphics,
+                                                          const DepthFormatPolicy& policy,
+                                                          bool has_stencil, uint32_t samples);
+
 struct RenderDepthInfo {
 	// Discovery keeps guest image information but can remap the view into a larger cache image.
 	TextureCache::ImageDesc     desc;

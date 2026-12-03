@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <span>
 #include <thread>
@@ -32,6 +33,12 @@ namespace Libs::Graphics {
 struct GraphicContext;
 struct ShaderParams;
 class CommandBuffer;
+
+namespace HW {
+class Context;
+class Shader;
+class UserConfig;
+} // namespace HW
 
 namespace ShaderRecompiler {
 struct CompileOptions;
@@ -200,6 +207,9 @@ public:
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
+	// The same, from a state snapshot a lookahead simulates.
+	void GetGraphicsPrograms(const HW::Context& context, const HW::UserConfig& user_config,
+	                         const HW::Shader& shaders, DrawRenderState& state);
 	// Null skips the dispatch.
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
@@ -208,6 +218,18 @@ public:
 	                              const DrawTargets& targets);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
 
+	// Pipeline lookahead: derives the key of a future draw or dispatch from a simulated state,
+	// compiling its programs but never creating a pipeline. Null when the real draw would skip
+	// the pipeline or the state is not one the lookahead models; skip_reason names the reason.
+	std::optional<GraphicsPipelineKey> LookaheadGraphicsPipeline(
+	    const HW::Context& context, const HW::UserConfig& user_config, const HW::Shader& shaders,
+	    uint32_t count, uint32_t instance_count, bool indirect,
+	    const ShaderIndirectOffsets& indirect_offsets, const char** skip_reason);
+	std::optional<uint64_t> LookaheadComputePipelineId(const HW::ComputeShaderInfo& regs,
+	                                                   bool async_compute, uint32_t group_x,
+	                                                   uint32_t group_y, uint32_t group_z,
+	                                                   bool use_thread_dimensions,
+	                                                   const char** skip_reason);
 private:
 	friend struct PipelineCacheTestAccess;
 
@@ -293,6 +315,13 @@ private:
 std::filesystem::path ShaderStorePath();
 // Host capabilities that change the emitted SPIR-V.
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
+
+// The pipeline key a draw produces from its state. Shared by the render path and the lookahead.
+GraphicsPipelineKey BuildGraphicsPipelineKey(const GraphicContext&  graphics,
+                                             const HW::Context&     context,
+                                             const HW::UserConfig&  user_config,
+                                             const DrawRenderState& state,
+                                             const DrawTargets&     targets);
 
 // Stages are indexed like GraphicsPipelineKey::stage_ids.
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,

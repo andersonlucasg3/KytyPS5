@@ -43,6 +43,9 @@ struct DrawIndirectArgs {
 	ShaderIndirectOffsets offsets;
 };
 
+// From the user-config primitive type; false when the draw is skipped.
+bool GetDrawTopology(const HW::UserConfig& ucfg, vk::PrimitiveTopology& topology);
+
 struct DrawIndexArgs {
 	uint32_t         index_count         = 0;
 	const void*      index_addr          = nullptr;

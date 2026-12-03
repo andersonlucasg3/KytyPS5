@@ -120,6 +120,9 @@ public:
 private:
 	void ProcessPm4(Pm4Execution& execution);
 	void SuspendPm4();
+	// Reads ahead in the current buffer and derives the keys of the draws and dispatches that
+	// follow the packet at offset_dw, without executing them. The caller checks the feature flag.
+	void                PipelineLookahead(std::span<const uint32_t> commands, uint32_t offset_dw);
 	void                CountDraw();
 	uint32_t            NumInstances();
 	const void*         IndexAddress(uint32_t first_index) const;
