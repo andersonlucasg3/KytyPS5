@@ -995,9 +995,15 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		const auto format =
 		    static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
 		if (base.atomic && !IsSupportedAtomicImageFormat(format, base.atomic64)) {
-			return SpecializationFail(
-			    fmt::format("atomic image descriptor {} uses unsupported format {}", i,
-			                static_cast<uint32_t>(format)));
+			// Vulkan cannot execute atomics on the 8/16-bit numeric formats. Titles leave such
+			// descriptors in tables that the executed path does not touch; keep the pipeline
+			// buildable by treating the descriptor as unbound instead of failing the title.
+			std::fprintf(stderr,
+			             "shader resource specialization: atomic image descriptor %u format %u "
+			             "treated as unbound\n",
+			             i, static_cast<uint32_t>(format));
+			image.numeric_class = Prospero::TextureNumericClass::Uint;
+			continue;
 		}
 		const bool storage      = base.resource_class == ImageResourceClass::Storage;
 		image.fmask             = Prospero::IsFmaskTextureFormat(format);
