@@ -1095,11 +1095,32 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	auto&                            bindings = m_graphics_bindings;
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
+	// Vulkan cannot execute image atomics on the 8/16-bit numeric formats. Skipping the draw
+	// keeps the GPU alive; a null storage binding makes the atomic fault the device.
+	const auto has_unsupported_atomic = [](const auto& runtime) {
+		const auto& program   = runtime.module->info;
+		const auto& resources = *runtime.resources;
+		for (uint32_t i = 0; i < program.info.images.size(); i++) {
+			const auto& image = program.info.images[i];
+			if (!image.written || !image.atomic) continue;
+			const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[i]);
+			if (ShaderRecompiler::IR::IsSupportedAtomicImageFormat(descriptor.Format(),
+			                                                       image.atomic64))
+				continue;
+			LOGF("graphics: skipping draw with unsupported atomic image %u format %u "
+			     "shader=0x%016" PRIx64 "\n",
+			     i, static_cast<uint32_t>(descriptor.Format()), program.shader_hash);
+			return true;
+		}
+		return false;
+	};
 	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
+		if (has_unsupported_atomic(state.vertex_info[i].stage)) return;
 		PrepareBindings(state.vertex_info[i].stage, bindings.vertex[i]);
 		descriptor_stages[stage_count++] = &bindings.vertex[i];
 	}
 	if (state.ps_active) {
+		if (has_unsupported_atomic(state.ps_input_info.stage)) return;
 		PrepareBindings(state.ps_input_info.stage, bindings.pixel);
 		descriptor_stages[stage_count++] = &bindings.pixel;
 	}

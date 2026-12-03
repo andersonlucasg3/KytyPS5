@@ -51,6 +51,25 @@ static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::Descriptor
 	return true;
 }
 
+// Vulkan cannot execute image atomics on the 8/16-bit numeric formats. Skipping the work keeps
+// the GPU alive; binding a null storage descriptor makes the atomic fault the device.
+static bool HasUnsupportedAtomicStorageImage(const ShaderStageRuntime& runtime) {
+	const auto& program   = runtime.module->info;
+	const auto& resources = *runtime.resources;
+	for (uint32_t i = 0; i < program.info.images.size(); i++) {
+		const auto& image = program.info.images[i];
+		if (!image.written || !image.atomic) continue;
+		const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[i]);
+		if (ShaderRecompiler::IR::IsSupportedAtomicImageFormat(descriptor.Format(), image.atomic64))
+			continue;
+		LOGF("graphics: skipping work with unsupported atomic image %u format %u "
+		     "shader=0x%016" PRIx64 "\n",
+		     i, static_cast<uint32_t>(descriptor.Format()), program.shader_hash);
+		return true;
+	}
+	return false;
+}
+
 bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
                                                 const CommandBuffer&          buffer) {
 	const auto& program   = input.stage.module->info;
@@ -363,6 +382,13 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		return;
 	}
 
+	// Vulkan cannot execute image atomics on the 8/16-bit numeric formats. Skipping the whole
+	// dispatch keeps the GPU alive; binding a null descriptor makes the atomic fault the device.
+	if (HasUnsupportedAtomicStorageImage(input_info.stage)) {
+		ResetBindings();
+		return;
+	}
+
 	if (use_thread_dimensions) {
 		thread_group_x = input_info.workgroup_counts[0];
 		thread_group_y = input_info.workgroup_counts[1];
@@ -513,6 +539,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	if (HasUnsupportedAtomicStorageImage(input_info.stage)) {
+		ResetBindings();
+		return;
+	}
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;

@@ -486,6 +486,16 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	if (descriptor.IsNull()) {
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
+	// Vulkan cannot execute image atomics on the 8/16-bit numeric formats. Titles still bind such
+	// descriptors on paths that may not touch them; keep the frame alive with a null binding.
+	if (storage && resource.atomic &&
+	    !ShaderRecompiler::IR::IsSupportedAtomicImageFormat(descriptor.Format(),
+	                                                        resource.atomic64)) {
+		std::fprintf(stderr,
+		             "graphics: unsupported atomic storage texture format %u treated as unbound\n",
+		             static_cast<uint32_t>(descriptor.Format()));
+		return {.layout = vk::ImageLayout::eGeneral};
+	}
 	// Image heap resolves do not follow the draws that sample them and storage access is not
 	// sampling: neither reports samples.
 	if (m_lod_stats && descriptor.MipStatsCntEn() && !resource.heap && !storage) {
