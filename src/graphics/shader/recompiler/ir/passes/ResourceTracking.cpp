@@ -4241,6 +4241,21 @@ private:
 		MakeSource(*handle, width, base_reg, descriptor, pc, sample_flags);
 		uint32_t bad_dword = 0;
 		if (!ValidateSource(descriptor, bad_dword)) {
+			if (expected == ValueOpcode::GetSamplerResource) {
+				// A sampler selected through a runtime descriptor pointer cannot be validated at
+				// planning time. Replace the dwords that cannot be evaluated with constants so the
+				// descriptor can still be materialized; the runtime keeps the statically known
+				// fields.
+				DescriptorSource fallback = descriptor;
+				for (uint32_t index = 0; index < width; ++index) {
+					if (fallback.dwords[index].Resolve().GetType() != Type::U32 ||
+					    !ValidateRuntimeValue(m_program, fallback.dwords[index])) {
+						fallback.dwords[index] = Value(0u);
+					}
+				}
+				source = InternSource(fallback);
+				return true;
+			}
 			if (expected == ValueOpcode::GetBufferResource &&
 			    std::all_of(descriptor.dwords.begin(), descriptor.dwords.begin() + width,
 			                [](Value word) { return word.Resolve().GetType() == Type::U32; })) {
