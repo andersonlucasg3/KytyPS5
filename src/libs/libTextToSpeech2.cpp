@@ -33,6 +33,12 @@ static int KYTY_SYSV_ABI TextToSpeech2Cancel() {
 	return OK;
 }
 
+static int KYTY_SYSV_ABI TextToSpeech2Speak(const void* /*parameter*/) {
+	PRINT_NAME();
+
+	return OK;
+}
+
 } // namespace TextToSpeech2
 
 LIB_DEFINE(InitTextToSpeech2_1) {
@@ -40,6 +46,7 @@ LIB_DEFINE(InitTextToSpeech2_1) {
 	LIB_FUNC("X0HZNbSiqyg", TextToSpeech2::TextToSpeech2Open);
 	LIB_FUNC("08JSg9p6bgQ", TextToSpeech2::TextToSpeech2GetSpeechStatus);
 	LIB_FUNC("2jiIxUmcsGo", TextToSpeech2::TextToSpeech2Cancel);
+	LIB_FUNC("8ntsRd07EQA", TextToSpeech2::TextToSpeech2Speak);
 }
 
 } // namespace Libs
