@@ -10,12 +10,18 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "libs/agc.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <fmt/format.h>
 #include <optional>
 #include <span>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 #include <xxhash.h>
 
 namespace Libs::Graphics {
@@ -162,6 +168,156 @@ bool IsUserDataControlPacket(const CommandProcessor& cp, uint32_t cmd_id, const 
 	return Agc::AgcIsInternalDataPacket(cmd_id, payload);
 }
 
+// Why a lookahead scan stopped. Logged per scan and counted in the periodic aggregate.
+enum class LookaheadStop : uint8_t {
+	EndOfBuffer,
+	WindowDwords,
+	WindowEvents,
+	Empty,
+	Truncated,
+	Predicated,
+	InvalidNop,
+	UserDataControl,
+	NoHandler,
+	StopOpcode,
+	UnknownOpcode,
+	CommandId,
+	DispatchArgs,
+};
+
+const char* LookaheadStopName(LookaheadStop stop) {
+	switch (stop) {
+		case LookaheadStop::EndOfBuffer: return "end";
+		case LookaheadStop::WindowDwords: return "window_dw";
+		case LookaheadStop::WindowEvents: return "window_events";
+		case LookaheadStop::Empty: return "empty";
+		case LookaheadStop::Truncated: return "truncated";
+		case LookaheadStop::Predicated: return "predicated";
+		case LookaheadStop::InvalidNop: return "nop";
+		case LookaheadStop::UserDataControl: return "userdata";
+		case LookaheadStop::NoHandler: return "no_handler";
+		case LookaheadStop::StopOpcode: return "stop";
+		case LookaheadStop::UnknownOpcode: return "unknown";
+		case LookaheadStop::CommandId: return "cmd_id";
+		case LookaheadStop::DispatchArgs: return "dispatch_args";
+	}
+	return "?";
+}
+
+constexpr uint32_t MaxScanLogs       = 100;
+constexpr auto     ScanLogInterval   = std::chrono::milliseconds {20};
+constexpr auto     ScanStatsInterval = std::chrono::seconds {5};
+constexpr size_t   MaxStopReasons    = 8;
+
+// The lookahead runs on the GPU thread, one scan at a time, so the totals need no locking.
+struct LookaheadStats {
+	uint64_t scans         = 0;
+	uint64_t scanned_dw    = 0;
+	uint64_t events        = 0;
+	uint64_t attempts      = 0;
+	uint64_t enqueued      = 0;
+	uint64_t deduped       = 0;
+	uint64_t dropped       = 0;
+	uint64_t skipped       = 0;
+	uint64_t queue         = 0;
+	uint64_t queue_peak    = 0;
+	uint64_t workers       = 0;
+	uint64_t workers_peak  = 0;
+	uint64_t last_attempts = 0;
+	uint64_t last_enqueued = 0;
+	uint64_t last_deduped  = 0;
+	uint64_t last_dropped  = 0;
+	std::unordered_map<uint32_t, uint64_t> stops;
+	uint32_t logged_scans = 0;
+	std::chrono::steady_clock::time_point next_scan_log;
+	std::chrono::steady_clock::time_point next_stats;
+};
+
+LookaheadStats& LookaheadScanStats() {
+	static LookaheadStats stats;
+	return stats;
+}
+
+void RecordLookaheadScan(const PipelineCache::PrefetchCounters& counters, uint32_t scanned_dw,
+                         uint32_t events, uint32_t skipped, LookaheadStop stop, uint32_t opcode) {
+	auto&      stats = LookaheadScanStats();
+	const auto now   = std::chrono::steady_clock::now();
+
+	const auto attempts = counters.attempts - stats.last_attempts;
+	const auto enqueued = counters.enqueued - stats.last_enqueued;
+	const auto deduped  = counters.deduped - stats.last_deduped;
+	const auto dropped  = counters.dropped - stats.last_dropped;
+	stats.last_attempts = counters.attempts;
+	stats.last_enqueued = counters.enqueued;
+	stats.last_deduped  = counters.deduped;
+	stats.last_dropped  = counters.dropped;
+
+	stats.scans++;
+	stats.scanned_dw += scanned_dw;
+	stats.events += events;
+	stats.skipped += skipped;
+	stats.attempts += attempts;
+	stats.enqueued += enqueued;
+	stats.deduped += deduped;
+	stats.dropped += dropped;
+	stats.queue        = counters.queue;
+	stats.queue_peak   = std::max(stats.queue_peak, counters.queue_peak);
+	stats.workers      = counters.workers;
+	stats.workers_peak = std::max(stats.workers_peak, counters.workers_peak);
+	stats.stops[(static_cast<uint32_t>(stop) << 8u) | (opcode & 0xffu)]++;
+
+	if (stats.logged_scans < MaxScanLogs && now >= stats.next_scan_log) {
+		stats.logged_scans++;
+		stats.next_scan_log = now + ScanLogInterval;
+		std::string where = LookaheadStopName(stop);
+		if (opcode != 0) {
+			where += fmt::format(":{}", Pm4::OpcodeName(opcode));
+		}
+		LOGF("PSO lookahead: dw=%" PRIu32 " events=%" PRIu32 " att=%" PRIu64 " enq=%" PRIu64
+		     " dedup=%" PRIu64 " skip=%" PRIu32 " stop=0x%02" PRIx32 "(%s)\n",
+		     scanned_dw, events, attempts, enqueued, deduped, skipped, opcode & 0xffu,
+		     where.c_str());
+	}
+
+	if (stats.next_stats == std::chrono::steady_clock::time_point {}) {
+		stats.next_stats = now + ScanStatsInterval;
+		return;
+	}
+	if (now < stats.next_stats) {
+		return;
+	}
+	stats.next_stats = now + ScanStatsInterval;
+
+	std::vector<std::pair<uint32_t, uint64_t>> top(stats.stops.begin(), stats.stops.end());
+	std::sort(top.begin(), top.end(),
+	          [](const auto& lhs, const auto& rhs) { return lhs.second > rhs.second; });
+	const auto  top_count = std::min<size_t>(top.size(), MaxStopReasons);
+	std::string reasons;
+	for (size_t i = 0; i < top_count; i++) {
+		if (i != 0) {
+			reasons += ' ';
+		}
+		const auto  key   = top[i].first;
+		const auto  op    = key & 0xffu;
+		std::string where = LookaheadStopName(static_cast<LookaheadStop>(key >> 8u));
+		if (op != 0) {
+			where += fmt::format(":{}", Pm4::OpcodeName(op));
+		}
+		reasons += fmt::format("0x{:02x}({}):{}", op, where, top[i].second);
+	}
+	const auto scans = static_cast<double>(stats.scans);
+	const auto line  = fmt::format(
+	    "PSO lookahead stats: scans={} dw_avg={:.1f} events_avg={:.2f} att_avg={:.2f} "
+	    "enq_avg={:.2f} dedup_avg={:.2f} skipped={} dropped={} queue={} queue_peak={} "
+	    "workers={} workers_peak={} stops={}",
+	    stats.scans, static_cast<double>(stats.scanned_dw) / scans,
+	    static_cast<double>(stats.events) / scans, static_cast<double>(stats.attempts) / scans,
+	    static_cast<double>(stats.enqueued) / scans, static_cast<double>(stats.deduped) / scans,
+	    stats.skipped, stats.dropped, stats.queue, stats.queue_peak, stats.workers,
+	    stats.workers_peak, reasons.empty() ? "none" : reasons);
+	LOGF("%s\n", line.c_str());
+}
+
 } // namespace
 
 bool PipelinePrefetchEnabled() {
@@ -196,12 +352,23 @@ bool IsPipelinePrefetchOpcode(uint32_t opcode) {
 }
 
 void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uint32_t offset_dw) {
+	const bool diagnostics = PipelinePrefetchCompileEnabled();
+	const auto report      = [&](uint32_t scanned_dw, uint32_t event_count, uint32_t skipped,
+	                             LookaheadStop stop, uint32_t opcode) {
+		if (!diagnostics) {
+			return;
+		}
+		RecordLookaheadScan(m_renderer.GetPipelineCache().GetPrefetchCounters(), scanned_dw,
+		                    event_count, skipped, stop, opcode);
+	};
 	if (commands.empty() || offset_dw >= commands.size()) {
+		report(0, 0, 0, LookaheadStop::Empty, 0);
 		return;
 	}
 	const auto total_dw   = static_cast<uint32_t>(commands.size());
 	const auto first_size = Pm4::PacketSizeDw(commands[offset_dw]);
 	if (first_size > total_dw - offset_dw) {
+		report(0, 0, 0, LookaheadStop::Truncated, (commands[offset_dw] >> 8u) & 0xffu);
 		return;
 	}
 	offset_dw += first_size;
@@ -220,8 +387,17 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 
 	Common::LockGuard lock(m_renderer.GetMutex());
 
-	uint32_t scanned = 0;
-	uint32_t events  = 0;
+	uint32_t      scanned     = 0;
+	uint32_t      events      = 0;
+	uint32_t      skipped     = 0;
+	uint32_t      stop_opcode = 0;
+	LookaheadStop stop_reason = LookaheadStop::EndOfBuffer;
+	bool          stopped     = false;
+	const auto    stop_scan   = [&](LookaheadStop reason, uint32_t opcode_value) {
+		stop_reason = reason;
+		stop_opcode = opcode_value;
+		stopped     = true;
+	};
 	while (offset_dw < total_dw && scanned < LookaheadWindowDwords &&
 	       events < LookaheadWindowEvents) {
 		const auto header    = commands[offset_dw];
@@ -232,10 +408,15 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 			scanned++;
 			continue;
 		}
-		if (remaining < 2 || packet_dw > remaining || (header & 1u) != 0) {
-			return;
+		const auto opcode = (header >> 8u) & 0xffu;
+		if (remaining < 2 || packet_dw > remaining) {
+			stop_scan(LookaheadStop::Truncated, opcode);
+			break;
 		}
-		const auto  opcode   = (header >> 8u) & 0xffu;
+		if ((header & 1u) != 0) {
+			stop_scan(LookaheadStop::Predicated, opcode);
+			break;
+		}
 		const auto  cmd_id   = header & ~1u;
 		const auto* payload  = commands.data() + offset_dw + 1;
 		uint32_t    consumed = packet_dw;
@@ -243,33 +424,39 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 		if (opcode == Pm4::IT_NOP) {
 			const auto r = KYTY_PM4_R(cmd_id);
 			if (r != Pm4::R_ZERO && r != Pm4::R_PUSH_MARKER && r != Pm4::R_POP_MARKER) {
-				return;
+				stop_scan(LookaheadStop::InvalidNop, opcode);
+				break;
 			}
 		} else if (opcode == Pm4::IT_SET_CONTEXT_REG || opcode == Pm4::IT_SET_SH_REG ||
 		           opcode == Pm4::IT_SET_UCONFIG_REG || opcode == Pm4::IT_SET_UCONFIG_REG_INDEX) {
 			if (opcode == Pm4::IT_SET_UCONFIG_REG || opcode == Pm4::IT_SET_UCONFIG_REG_INDEX) {
 				if (packet_dw < 3 || IsUserDataControlPacket(sim, cmd_id, payload)) {
-					return;
+					stop_scan(LookaheadStop::UserDataControl, opcode);
+					break;
 				}
 			}
 			const auto handler = g_cp_op_func[opcode];
 			if (handler == nullptr) {
-				return;
+				stop_scan(LookaheadStop::NoHandler, opcode);
+				break;
 			}
 			consumed = handler(sim, cmd_id, payload, remaining, total_dw) + 1;
 			if (consumed > remaining) {
-				return;
+				stop_scan(LookaheadStop::Truncated, opcode);
+				break;
 			}
 		} else if (opcode == Pm4::IT_SET_BASE || opcode == Pm4::IT_INDEX_TYPE ||
 		           opcode == Pm4::IT_INDEX_BUFFER_SIZE || opcode == Pm4::IT_INDEX_BASE ||
 		           opcode == Pm4::IT_NUM_INSTANCES) {
 			const auto handler = g_cp_op_func[opcode];
 			if (handler == nullptr) {
-				return;
+				stop_scan(LookaheadStop::NoHandler, opcode);
+				break;
 			}
 			consumed = handler(sim, cmd_id, payload, remaining, total_dw) + 1;
 			if (consumed > remaining) {
-				return;
+				stop_scan(LookaheadStop::Truncated, opcode);
+				break;
 			}
 		} else if (opcode == Pm4::IT_PFP_SYNC_ME || IsStateNeutralOpcode(opcode)) {
 			// Orders GPU work only; no render state changes and no handler side effects here.
@@ -283,23 +470,35 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 
 			switch (opcode) {
 				case Pm4::IT_DRAW_INDEX_2: {
-					if (cmd_id != 0xc0042700u) return;
+					if (cmd_id != 0xc0042700u) {
+						stop_scan(LookaheadStop::CommandId, opcode);
+						break;
+					}
 					count = payload[3];
 					break;
 				}
 				case Pm4::IT_DRAW_INDEX_OFFSET_2: {
-					if (cmd_id != 0xc0033500u) return;
+					if (cmd_id != 0xc0033500u) {
+						stop_scan(LookaheadStop::CommandId, opcode);
+						break;
+					}
 					count = payload[2];
 					break;
 				}
 				case Pm4::IT_DRAW_INDEX_MULTI_INST: {
-					if (cmd_id != 0xc0073a00u) return;
+					if (cmd_id != 0xc0073a00u) {
+						stop_scan(LookaheadStop::CommandId, opcode);
+						break;
+					}
 					instance_count = payload[0] != 0 ? payload[0] : 1;
 					count          = payload[6];
 					break;
 				}
 				case Pm4::IT_DRAW_INDEX_AUTO: {
-					if (cmd_id != 0xc0012d00u) return;
+					if (cmd_id != 0xc0012d00u) {
+						stop_scan(LookaheadStop::CommandId, opcode);
+						break;
+					}
 					indexed = false;
 					count   = payload[0];
 					break;
@@ -307,7 +506,10 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 				case Pm4::IT_DRAW_INDIRECT:
 				case Pm4::IT_DRAW_INDEX_INDIRECT: {
 					indexed = opcode == Pm4::IT_DRAW_INDEX_INDIRECT;
-					if (cmd_id != (indexed ? 0xc0032500u : 0xc0032400u)) return;
+					if (cmd_id != (indexed ? 0xc0032500u : 0xc0032400u)) {
+						stop_scan(LookaheadStop::CommandId, opcode);
+						break;
+					}
 					const auto draw_initiator = payload[3];
 					if ((draw_initiator & ~0x20u) != (indexed ? 0u : 2u) ||
 					    sim.m_draw_indirect_args_base_addr == 0) {
@@ -330,7 +532,10 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 				case Pm4::IT_DRAW_INDIRECT_MULTI:
 				case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI: {
 					indexed = opcode == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI;
-					if (cmd_id != (indexed ? 0xc0083800u : 0xc0082c00u)) return;
+					if (cmd_id != (indexed ? 0xc0083800u : 0xc0082c00u)) {
+						stop_scan(LookaheadStop::CommandId, opcode);
+						break;
+					}
 					if (payload[4] == 0) {
 						// The packet's count bound is zero, so it draws nothing.
 						has_event = false;
@@ -351,10 +556,17 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 					// Same speculative risk as the single-indirect case above.
 					break;
 				}
-				default: return;
+				default: {
+					stop_scan(LookaheadStop::UnknownOpcode, opcode);
+					break;
+				}
+			}
+			if (stopped) {
+				break;
 			}
 
 			if (!has_event) {
+				skipped++;
 				offset_dw += consumed;
 				scanned += consumed;
 				continue;
@@ -371,7 +583,10 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 			}
 		} else if (IsDispatchOpcode(opcode)) {
 			if (opcode == Pm4::IT_DISPATCH_DIRECT) {
-				if (cmd_id != 0xc0031500u) return;
+				if (cmd_id != 0xc0031500u) {
+					stop_scan(LookaheadStop::CommandId, opcode);
+					break;
+				}
 				const auto mode = payload[3];
 				sim.GetShCtx().SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 				events++;
@@ -390,13 +605,15 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 				uint32_t mode = 0;
 				if (cmd_id == 0xc0011600u) {
 					if (sim.GetDispatchIndirectArgsBaseAddress() == 0) {
-						return;
+						stop_scan(LookaheadStop::DispatchArgs, opcode);
+						break;
 					}
 					mode = payload[1];
 				} else if (cmd_id == 0xc0021600u) {
 					mode = payload[2];
 				} else {
-					return;
+					stop_scan(LookaheadStop::CommandId, opcode);
+					break;
 				}
 				// The groups come from guest memory at draw time; only the wave size is static.
 				sim.GetShCtx().SetCsWaveSize(Pm4::ComputeWaveSize(mode));
@@ -404,14 +621,27 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 				LogSkip("future dispatch", "indirect dispatch arguments");
 			}
 		} else if (IsLookaheadStopOpcode(opcode)) {
-			return;
+			stop_scan(LookaheadStop::StopOpcode, opcode);
+			break;
 		} else {
-			return;
+			stop_scan(LookaheadStop::UnknownOpcode, opcode);
+			break;
 		}
 
 		offset_dw += consumed;
 		scanned += consumed;
 	}
+
+	if (!stopped) {
+		if (offset_dw >= total_dw) {
+			stop_reason = LookaheadStop::EndOfBuffer;
+		} else if (scanned >= LookaheadWindowDwords) {
+			stop_reason = LookaheadStop::WindowDwords;
+		} else {
+			stop_reason = LookaheadStop::WindowEvents;
+		}
+	}
+	report(scanned, events, skipped, stop_reason, stop_opcode);
 }
 
 } // namespace Libs::Graphics

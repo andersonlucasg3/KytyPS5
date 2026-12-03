@@ -918,6 +918,9 @@ constexpr uint32_t PopContext           = 1u << 10u;
 
 constexpr uint32_t UC_NUM = 0x3FFF + 1;
 
+// Name of a type-3 opcode, for logs; "<unknown>" when the table has no entry.
+const char* OpcodeName(uint32_t opcode);
+
 void DumpPm4PacketStream(Common::File* file, const uint32_t* cmd_buffer, uint32_t start_dw,
                          uint32_t num_dw);
 

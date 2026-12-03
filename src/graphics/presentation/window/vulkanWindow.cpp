@@ -597,14 +597,17 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		    vk::SampleCountFlagBits::e1;
 	}
 	// Occlusion queries reset their queries from the host and count samples exactly where they can.
+	// The features are requested whenever the device has them; the config only decides whether
+	// queries start enabled, as the first dump can enable them at runtime.
+	graphics.occlusion_queries_available = supported12.hostQueryReset;
 	graphics.occlusion_queries_enabled =
-	    Config::OcclusionQueriesEnabled() && supported12.hostQueryReset;
-	graphics.occlusion_query_precise_enabled =
-	    graphics.occlusion_queries_enabled && supported2.features.occlusionQueryPrecise;
-	features12.hostQueryReset             = graphics.occlusion_queries_enabled;
+	    Config::OcclusionQueriesEnabled() && graphics.occlusion_queries_available;
+	graphics.occlusion_query_precise_enabled = supported2.features.occlusionQueryPrecise;
+	features12.hostQueryReset             = graphics.occlusion_queries_available;
 	device_features.occlusionQueryPrecise = graphics.occlusion_query_precise_enabled;
 	LOGF("Vulkan ray query: %s\n", ray_query_enabled ? "true" : "false");
-	LOGF("Vulkan occlusion queries: %s, precise: %s\n",
+	LOGF("Vulkan occlusion queries: available: %s, enabled: %s, precise: %s\n",
+	     graphics.occlusion_queries_available ? "true" : "false",
 	     graphics.occlusion_queries_enabled ? "true" : "false",
 	     graphics.occlusion_query_precise_enabled ? "true" : "false");
 	device_features.shaderInt64 = VK_TRUE;

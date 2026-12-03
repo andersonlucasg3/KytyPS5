@@ -1053,15 +1053,27 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 				     "\n",
 				     event_index, event_address);
 			}
-			if (auto& queries = m_renderer.GetOcclusionQueries(); queries.Enabled()) {
+			auto& queries = m_renderer.GetOcclusionQueries();
+			if (queries.Enabled()) {
+				queries.Dump(event_address);
+				break;
+			}
+			// The dump is a point between draws: creating the pool here keeps every begin/end pair
+			// of the following draws intact, and the queries already recorded had none.
+			if (queries.Enable()) {
+				m_renderer.GetGraphics().occlusion_queries_enabled = true;
+				static std::once_flag enabled_once;
+				std::call_once(enabled_once, [] {
+					Log::WriteToConsoleAndLog("Graphics: occlusion queries enabled at runtime\n");
+				});
 				queries.Dump(event_address);
 				break;
 			}
 			static std::once_flag warning_once;
 			std::call_once(warning_once, [] {
 				std::printf("Warning: game uses occlusion queries, which are treated as always "
-				            "visible without --occlusion-queries; GPU usage may be higher and FPS "
-				            "may be lower.\n");
+				            "visible because the device has no host query reset; GPU usage may be "
+				            "higher and FPS may be lower.\n");
 			});
 
 			// Without host occlusion queries, publish an always-visible result. The PS5 layout

@@ -1489,6 +1489,7 @@ bool PipelineCache::PrefetchQueue::QueueLocked(
 		return false;
 	}
 	m_jobs.push(std::move(job));
+	m_queue_peak = std::max<uint64_t>(m_queue_peak, m_jobs.size());
 	// Workers that already timed out are joined outside the lock.
 	for (auto iter = m_workers.begin(); iter != m_workers.end();) {
 		if (!(*iter)->finished) {
@@ -1503,10 +1504,12 @@ bool PipelineCache::PrefetchQueue::QueueLocked(
 	while (m_jobs.size() > m_workers.size() && m_workers.size() < limit) {
 		StartWorkerLocked();
 	}
+	m_workers_peak = std::max<uint64_t>(m_workers_peak, m_workers.size());
 	return true;
 }
 
 void PipelineCache::PrefetchQueue::EnqueueCompute(const ShaderModule& module) {
+	m_attempts.fetch_add(1, std::memory_order_relaxed);
 	// A build without a driver cache cannot create pipelines.
 	if (m_cache.m_driver_cache == nullptr) {
 		return;
@@ -1514,6 +1517,7 @@ void PipelineCache::PrefetchQueue::EnqueueCompute(const ShaderModule& module) {
 	{
 		std::scoped_lock lock(m_cache.m_pipeline_mutex);
 		if (m_cache.m_compute_pipelines.contains(module.id)) {
+			m_deduped.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
 	}
@@ -1521,12 +1525,19 @@ void PipelineCache::PrefetchQueue::EnqueueCompute(const ShaderModule& module) {
 	bool                                 dropped = false;
 	{
 		std::scoped_lock lock(m_mutex);
-		if (m_stopping || !m_requested_compute.insert(module.id).second) {
+		if (m_stopping) {
 			return;
 		}
-		if (!QueueLocked(Job {ComputeJob {.module = module}}, retired)) {
+		if (!m_requested_compute.insert(module.id).second) {
+			m_deduped.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		if (QueueLocked(Job {ComputeJob {.module = module}}, retired)) {
+			m_enqueued.fetch_add(1, std::memory_order_relaxed);
+		} else {
 			// A later lookahead may still find room once the workers drain the queue.
 			m_requested_compute.erase(module.id);
+			m_dropped.fetch_add(1, std::memory_order_relaxed);
 			dropped       = !m_full_logged;
 			m_full_logged = true;
 		}
@@ -1548,6 +1559,7 @@ void PipelineCache::PrefetchQueue::EnqueueCompute(const ShaderModule& module) {
 
 void PipelineCache::PrefetchQueue::EnqueueGraphics(const GraphicsPipelineKey& key,
                                                    const DrawRenderState&      state) {
+	m_attempts.fetch_add(1, std::memory_order_relaxed);
 	// A build without a driver cache cannot create pipelines.
 	if (m_cache.m_driver_cache == nullptr) {
 		return;
@@ -1555,6 +1567,7 @@ void PipelineCache::PrefetchQueue::EnqueueGraphics(const GraphicsPipelineKey& ke
 	{
 		std::scoped_lock lock(m_cache.m_pipeline_mutex);
 		if (m_cache.m_graphics_pipelines.contains(key)) {
+			m_deduped.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
 	}
@@ -1562,7 +1575,11 @@ void PipelineCache::PrefetchQueue::EnqueueGraphics(const GraphicsPipelineKey& ke
 	// Repeated lookaheads of the same draw must not copy the stages again.
 	{
 		std::scoped_lock lock(m_mutex);
-		if (m_stopping || m_requested_graphics.contains(hash)) {
+		if (m_stopping) {
+			return;
+		}
+		if (m_requested_graphics.contains(hash)) {
+			m_deduped.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
 	}
@@ -1582,11 +1599,18 @@ void PipelineCache::PrefetchQueue::EnqueueGraphics(const GraphicsPipelineKey& ke
 	bool                                 dropped = false;
 	{
 		std::scoped_lock lock(m_mutex);
-		if (m_stopping || !m_requested_graphics.insert(hash).second) {
+		if (m_stopping) {
 			return;
 		}
-		if (!QueueLocked(Job {std::move(job)}, retired)) {
+		if (!m_requested_graphics.insert(hash).second) {
+			m_deduped.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		if (QueueLocked(Job {std::move(job)}, retired)) {
+			m_enqueued.fetch_add(1, std::memory_order_relaxed);
+		} else {
 			m_requested_graphics.erase(hash);
+			m_dropped.fetch_add(1, std::memory_order_relaxed);
 			dropped       = !m_full_logged;
 			m_full_logged = true;
 		}
@@ -1701,9 +1725,11 @@ void PipelineCache::PrefetchQueue::Compile(const GraphicsJob& job) {
 }
 
 void PipelineCache::PrefetchQueue::LogStatus() {
-	uint64_t workers   = 0;
-	uint64_t queue     = 0;
-	uint64_t requested = 0;
+	uint64_t workers      = 0;
+	uint64_t queue        = 0;
+	uint64_t queue_peak   = 0;
+	uint64_t workers_peak = 0;
+	uint64_t requested    = 0;
 	{
 		std::scoped_lock lock(m_mutex);
 		const auto       now = std::chrono::steady_clock::now();
@@ -1714,14 +1740,40 @@ void PipelineCache::PrefetchQueue::LogStatus() {
 		for (const auto& worker: m_workers) {
 			workers += worker->finished ? 0u : 1u;
 		}
-		queue     = m_jobs.size();
-		requested = m_requested_compute.size() + m_requested_graphics.size();
+		queue        = m_jobs.size();
+		queue_peak   = m_queue_peak;
+		workers_peak = m_workers_peak;
+		requested    = m_requested_compute.size() + m_requested_graphics.size();
 	}
 	PipelineCacheLog(
-	    "PSO prefetch: workers={} queue={} compiled_gfx={} compiled_cs={} failed={} requested={}",
-	    workers, queue, m_compiled_gfx.load(std::memory_order_relaxed),
+	    "PSO prefetch: workers={} queue={} queue_peak={} workers_peak={} compiled_gfx={} "
+	    "compiled_cs={} failed={} requested={}",
+	    workers, queue, queue_peak, workers_peak,
+	    m_compiled_gfx.load(std::memory_order_relaxed),
 	    m_compiled_cs.load(std::memory_order_relaxed), m_failed.load(std::memory_order_relaxed),
 	    requested);
+}
+
+PipelineCache::PrefetchCounters PipelineCache::PrefetchQueue::GetCounters() {
+	PrefetchCounters counters;
+	counters.attempts = m_attempts.load(std::memory_order_relaxed);
+	counters.enqueued = m_enqueued.load(std::memory_order_relaxed);
+	counters.deduped  = m_deduped.load(std::memory_order_relaxed);
+	counters.dropped  = m_dropped.load(std::memory_order_relaxed);
+	{
+		std::scoped_lock lock(m_mutex);
+		counters.queue        = m_jobs.size();
+		counters.queue_peak   = m_queue_peak;
+		counters.workers_peak = m_workers_peak;
+		for (const auto& worker: m_workers) {
+			counters.workers += worker->finished ? 0u : 1u;
+		}
+	}
+	return counters;
+}
+
+PipelineCache::PrefetchCounters PipelineCache::GetPrefetchCounters() {
+	return m_prefetch.GetCounters();
 }
 
 void PipelineCache::PrefetchQueue::Stop() {

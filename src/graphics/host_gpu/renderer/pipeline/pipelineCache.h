@@ -208,6 +208,19 @@ public:
 		bool                    uses_image_heap       = false;
 	};
 
+	// Queue progress for the lookahead's scan diagnostics.
+	struct PrefetchCounters {
+		uint64_t attempts     = 0;
+		uint64_t enqueued     = 0;
+		uint64_t deduped      = 0;
+		uint64_t dropped      = 0;
+		uint64_t queue        = 0;
+		uint64_t queue_peak   = 0;
+		uint64_t workers      = 0;
+		uint64_t workers_peak = 0;
+	};
+	[[nodiscard]] PrefetchCounters GetPrefetchCounters();
+
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
 	// The same, from a state snapshot a lookahead simulates.
@@ -282,6 +295,8 @@ private:
 		void EnqueueCompute(const ShaderModule& module);
 		// Queues the graphics pipeline of `key` with copies of its stages, once per key.
 		void EnqueueGraphics(const GraphicsPipelineKey& key, const DrawRenderState& state);
+		// Snapshot of the counters the lookahead's diagnostics read.
+		[[nodiscard]] PrefetchCounters GetCounters();
 		// Drops the queued jobs, wakes the workers and joins them.
 		void Stop();
 
@@ -330,6 +345,13 @@ private:
 		std::unordered_set<uint64_t>          m_requested_compute;
 		std::unordered_set<std::size_t>       m_requested_graphics;
 		std::vector<std::unique_ptr<Worker>>  m_workers;
+		std::atomic<uint64_t>                 m_attempts {0};
+		std::atomic<uint64_t>                 m_enqueued {0};
+		std::atomic<uint64_t>                 m_deduped {0};
+		std::atomic<uint64_t>                 m_dropped {0};
+		// High-water marks; guarded by m_mutex.
+		uint64_t                              m_queue_peak   = 0;
+		uint64_t                              m_workers_peak = 0;
 		std::atomic<uint64_t>                 m_compiled_gfx {0};
 		std::atomic<uint64_t>                 m_compiled_cs {0};
 		std::atomic<uint64_t>                 m_failed {0};

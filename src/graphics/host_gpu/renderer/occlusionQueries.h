@@ -37,6 +37,9 @@ public:
 
 	[[nodiscard]] bool Enabled() const { return m_pool != nullptr; }
 
+	// Creates the query pool on first use, when the device supports host query resets.
+	[[nodiscard]] bool Enable();
+
 	// In the draw's rendering: the query that counts its samples, or -1.
 	[[nodiscard]] int32_t Begin(vk::CommandBuffer command) {
 		return m_open == 0 ? -1 : BeginQuery(command);
@@ -65,8 +68,10 @@ private:
 	};
 
 	int32_t BeginQuery(vk::CommandBuffer command);
+	void    CreatePool();
 	void    PublishDumps();
 
+	GraphicContext&          m_graphics;
 	CommandScheduler&        m_scheduler;
 	vk::Device               m_device;
 	vk::QueryPool            m_pool;

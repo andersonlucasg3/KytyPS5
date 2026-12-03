@@ -11,19 +11,33 @@ namespace Libs::Graphics {
 constexpr uint32_t QUERY_COUNT = 16384;
 
 OcclusionQueries::OcclusionQueries(GraphicContext& graphics, CommandScheduler& scheduler)
-    : m_scheduler(scheduler) {
-	if (!graphics.occlusion_queries_enabled) {
-		return;
+    : m_graphics(graphics), m_scheduler(scheduler) {
+	if (graphics.occlusion_queries_enabled) {
+		CreatePool();
 	}
-	m_device = graphics.device;
+}
+
+bool OcclusionQueries::Enable() {
+	if (m_pool) {
+		return true;
+	}
+	if (!m_graphics.occlusion_queries_available) {
+		return false;
+	}
+	CreatePool();
+	return true;
+}
+
+void OcclusionQueries::CreatePool() {
+	if (m_graphics.occlusion_query_precise_enabled) {
+		m_control = vk::QueryControlFlagBits::ePrecise;
+	}
+	m_device = m_graphics.device;
 	const vk::QueryPoolCreateInfo info {.queryType  = vk::QueryType::eOcclusion,
 	                                    .queryCount = QUERY_COUNT};
 	RequireVulkanSuccess(m_device.createQueryPool(&info, nullptr, &m_pool), "vkCreateQueryPool");
 	m_device.resetQueryPool(m_pool, 0, QUERY_COUNT);
 	m_results.resize(QUERY_COUNT);
-	if (graphics.occlusion_query_precise_enabled) {
-		m_control = vk::QueryControlFlagBits::ePrecise;
-	}
 }
 
 OcclusionQueries::~OcclusionQueries() {
