@@ -14,6 +14,7 @@
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -27,6 +28,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -269,8 +271,8 @@ private:
 
 	using ModuleMap = std::unordered_map<uint64_t, const ShaderModule*>;
 
-	// Compiles the pipelines of future dispatches away from the render thread. A job copies the
-	// module, whose objects stay alive until this cache is destroyed.
+	// Compiles the pipelines of future draws and dispatches away from the render thread. A job
+	// copies the modules, whose objects stay alive until this cache is destroyed.
 	class PrefetchQueue {
 	public:
 		explicit PrefetchQueue(PipelineCache& cache): m_cache(cache) {}
@@ -278,14 +280,30 @@ private:
 		KYTY_CLASS_NO_COPY(PrefetchQueue);
 		// Queues the compute pipeline of `module`, once per module id.
 		void EnqueueCompute(const ShaderModule& module);
+		// Queues the graphics pipeline of `key` with copies of its stages, once per key.
+		void EnqueueGraphics(const GraphicsPipelineKey& key, const DrawRenderState& state);
 		// Drops the queued jobs, wakes the workers and joins them.
 		void Stop();
 
 	private:
 		// A worker that finds no job for this long exits; the next job starts another.
-		static constexpr auto   IdleTimeout = std::chrono::seconds {2};
-		static constexpr size_t MaxJobs     = 128;
-		static constexpr size_t MaxWorkers  = 8;
+		static constexpr auto   IdleTimeout    = std::chrono::seconds {2};
+		// Spacing of the throughput line while jobs are being queued or compiled.
+		static constexpr auto   StatusInterval = std::chrono::seconds {5};
+		static constexpr size_t MaxJobs        = 128;
+		static constexpr size_t MaxWorkers     = 8;
+
+		struct ComputeJob {
+			ShaderModule module;
+		};
+
+		struct GraphicsJob {
+			GraphicsPipelineKey         key;
+			std::array<ShaderModule, 4> stages;
+			std::array<bool, 4>         present {};
+		};
+
+		using Job = std::variant<ComputeJob, GraphicsJob>;
 
 		struct Worker {
 			std::thread thread;
@@ -296,18 +314,28 @@ private:
 		[[nodiscard]] static size_t WorkerLimit();
 		// Requires m_mutex.
 		void StartWorkerLocked();
+		// Requires m_mutex. False when the queue is full.
+		bool QueueLocked(Job&& job, std::vector<std::unique_ptr<Worker>>& retired);
 		void WorkerLoop(Worker& worker);
-		void Compile(const ShaderModule& module);
+		void Compile(const ComputeJob& job);
+		void Compile(const GraphicsJob& job);
+		// Writes the throughput line, at most once per StatusInterval.
+		void LogStatus();
 
-		PipelineCache&                       m_cache;
-		std::mutex                           m_mutex;
-		std::condition_variable              m_ready;
-		std::queue<ShaderModule>             m_jobs;
-		// Every module id queued once; a pipeline that fails to compile is not retried.
-		std::unordered_set<uint64_t>         m_requested;
-		std::vector<std::unique_ptr<Worker>> m_workers;
-		bool                                 m_stopping    = false;
-		bool                                 m_full_logged = false;
+		PipelineCache&                        m_cache;
+		std::mutex                            m_mutex;
+		std::condition_variable               m_ready;
+		std::queue<Job>                       m_jobs;
+		// Every request queued once; a pipeline that fails to compile is not retried.
+		std::unordered_set<uint64_t>          m_requested_compute;
+		std::unordered_set<std::size_t>       m_requested_graphics;
+		std::vector<std::unique_ptr<Worker>>  m_workers;
+		std::atomic<uint64_t>                 m_compiled_gfx {0};
+		std::atomic<uint64_t>                 m_compiled_cs {0};
+		std::atomic<uint64_t>                 m_failed {0};
+		std::chrono::steady_clock::time_point m_next_status_log;
+		bool                                  m_stopping    = false;
+		bool                                  m_full_logged = false;
 	};
 
 	GraphicContext&                        m_graphics;
@@ -373,10 +401,11 @@ GraphicsPipelineKey BuildGraphicsPipelineKey(const GraphicContext&  graphics,
                                              const DrawTargets&     targets);
 
 // Stages are indexed like GraphicsPipelineKey::stage_ids.
-void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
-                            vk::PipelineCache                          driver_cache);
+                            vk::PipelineCache                          driver_cache,
+                            bool                                       allow_failure = false);
 bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderModule& module, vk::PipelineCache driver_cache,
                             bool allow_failure = false);

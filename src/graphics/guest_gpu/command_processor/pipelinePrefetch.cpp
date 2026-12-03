@@ -22,8 +22,8 @@ namespace Libs::Graphics {
 
 namespace {
 
-constexpr uint32_t LookaheadWindowDwords = 512;
-constexpr uint32_t LookaheadWindowEvents = 8;
+constexpr uint32_t LookaheadWindowDwords = 2048;
+constexpr uint32_t LookaheadWindowEvents = 32;
 constexpr uint32_t MaxSkipLogs           = 64;
 
 bool IsDrawOpcode(uint32_t opcode) {
@@ -44,6 +44,26 @@ bool IsDispatchOpcode(uint32_t opcode) {
 	return opcode == Pm4::IT_DISPATCH_DIRECT || opcode == Pm4::IT_DISPATCH_INDIRECT;
 }
 
+// Packets whose handlers only order GPU work or touch guest memory and caches, never the render
+// state a pipeline key is built from. The scan advances over them without running the handler.
+bool IsStateNeutralOpcode(uint32_t opcode) {
+	switch (opcode) {
+		// CpOpEventWrite: TriggerEvent writes occlusion results/labels, no render registers.
+		case Pm4::IT_EVENT_WRITE:
+		// CpOpReleaseMem: labels, occlusion counters and scheduler flushes, no render registers.
+		case Pm4::IT_RELEASE_MEM:
+		// CpOpMemSemaphore: guest counter and PM4 suspension, no render registers.
+		case Pm4::IT_MEM_SEMAPHORE:
+		// CpOpAcquireMem: texture writeback only.
+		case Pm4::IT_ACQUIRE_MEM:
+		// No handler: the real path rejects it, so it never mutates render state.
+		case Pm4::IT_SURFACE_SYNC:
+		// CpOpGetLodStats: mip statistics and the guest report buffer only.
+		case Pm4::IT_GET_LOD_STATS: return true;
+		default: return false;
+	}
+}
+
 // Packets that make later execution depend on the guest or that have side effects.
 bool IsLookaheadStopOpcode(uint32_t opcode) {
 	switch (opcode) {
@@ -52,9 +72,6 @@ bool IsLookaheadStopOpcode(uint32_t opcode) {
 		case Pm4::IT_WAIT_REG_MEM:
 		case Pm4::IT_WAIT_REG_MEM_64:
 		case Pm4::IT_WRITE_DATA:
-		case Pm4::IT_EVENT_WRITE:
-		case Pm4::IT_RELEASE_MEM:
-		case Pm4::IT_MEM_SEMAPHORE:
 		case Pm4::IT_DMA_DATA:
 		case Pm4::IT_COPY_DATA:
 		case Pm4::IT_CLEAR_STATE:
@@ -63,12 +80,9 @@ bool IsLookaheadStopOpcode(uint32_t opcode) {
 		case Pm4::IT_SET_SH_REG_INDIRECT:
 		case Pm4::IT_SET_UCONFIG_REG_INDIRECT:
 		case Pm4::IT_SET_PREDICATION:
-		case Pm4::IT_ACQUIRE_MEM:
-		case Pm4::IT_GET_LOD_STATS:
 		case Pm4::IT_SET_CONFIG_REG:
 		case Pm4::IT_SET_QUEUE_REG:
 		case Pm4::IT_CONTEXT_CONTROL:
-		case Pm4::IT_SURFACE_SYNC:
 		case Pm4::IT_CP_DMA:
 		case Pm4::IT_DISPATCH_DRAW: return true;
 		default: return false;
@@ -225,7 +239,6 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 		const auto  cmd_id   = header & ~1u;
 		const auto* payload  = commands.data() + offset_dw + 1;
 		uint32_t    consumed = packet_dw;
-		bool        stop     = false;
 
 		if (opcode == Pm4::IT_NOP) {
 			const auto r = KYTY_PM4_R(cmd_id);
@@ -258,8 +271,8 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 			if (consumed > remaining) {
 				return;
 			}
-		} else if (opcode == Pm4::IT_PFP_SYNC_ME) {
-			// Orders the pipeline only; no render state changes.
+		} else if (opcode == Pm4::IT_PFP_SYNC_ME || IsStateNeutralOpcode(opcode)) {
+			// Orders GPU work only; no render state changes and no handler side effects here.
 		} else if (IsDrawOpcode(opcode)) {
 			bool                  indexed        = true;
 			uint32_t              count          = 0;
@@ -298,7 +311,9 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 					const auto draw_initiator = payload[3];
 					if ((draw_initiator & ~0x20u) != (indexed ? 0u : 2u) ||
 					    sim.m_draw_indirect_args_base_addr == 0) {
-						return;
+						// The real draw rejects this state; do not derive a key for it.
+						has_event = false;
+						break;
 					}
 					const IndirectDrawRegisters registers {
 					    payload[1] & 0xffffu, payload[2] & 0xffffu,
@@ -307,9 +322,9 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 					    Pm4::SH_NOP};
 					indirect = LookaheadIndirectOffsets(registers, offsets);
 					count    = 1;
-					// The record offsets are unknown; the draw's fallback may also patch the
-					// shader's user SGPRs, so the scan does not model later state.
-					stop = true;
+					// On a CPU fallback the record offsets are unknown and the draw patches the
+					// shader's user SGPRs, so this key can differ from the real draw's and go
+					// unused. The scan continues; the queue cap and the dedup bound the waste.
 					break;
 				}
 				case Pm4::IT_DRAW_INDIRECT_MULTI:
@@ -322,7 +337,9 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 						break;
 					}
 					if (sim.m_draw_indirect_args_base_addr == 0) {
-						return;
+						// The real draw rejects this state; do not derive a key for it.
+						has_event = false;
+						break;
 					}
 					const IndirectDrawRegisters registers {
 					    payload[1] & 0xffffu, payload[2] & 0xffffu,
@@ -331,7 +348,7 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 					    (payload[3] >> 31u) != 0 ? payload[3] & 0xffffu : Pm4::SH_NOP};
 					indirect = LookaheadIndirectOffsets(registers, offsets);
 					count    = 1;
-					stop     = true;
+					// Same speculative risk as the single-indirect case above.
 					break;
 				}
 				default: return;
@@ -394,9 +411,6 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 
 		offset_dw += consumed;
 		scanned += consumed;
-		if (stop) {
-			return;
-		}
 	}
 }
 

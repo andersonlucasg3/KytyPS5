@@ -30,6 +30,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <limits>
@@ -1146,7 +1147,12 @@ std::optional<GraphicsPipelineKey> PipelineCache::LookaheadGraphicsPipeline(
 		}
 	}
 
-	return BuildGraphicsPipelineKey(m_graphics, context, user_config, state, targets);
+	const auto key = BuildGraphicsPipelineKey(m_graphics, context, user_config, state, targets);
+	// The job copies the stage modules and compiles outside the render mutex.
+	if (PipelinePrefetchCompileEnabled()) {
+		m_prefetch.EnqueueGraphics(key, state);
+	}
+	return key;
 }
 
 std::optional<uint64_t>
@@ -1454,13 +1460,50 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 }
 
 size_t PipelineCache::PrefetchQueue::WorkerLimit() {
-	return std::clamp<size_t>(std::thread::hardware_concurrency(), 1, MaxWorkers);
+	static const size_t resolved = [] {
+		size_t      limit = std::clamp<size_t>(std::thread::hardware_concurrency(), 1, MaxWorkers);
+		const char* value = std::getenv("KYTY_PREFETCH_WORKERS");
+		if (value != nullptr && value[0] != '\0') {
+			char*      end     = nullptr;
+			const auto workers = std::strtoul(value, &end, 10);
+			if (end != value && *end == '\0' && workers != 0) {
+				limit = std::min<size_t>(workers, MaxWorkers);
+			}
+		}
+		PipelineCacheLog("PSO prefetch: worker limit {} (KYTY_PREFETCH_WORKERS={})", limit,
+		                 value != nullptr && value[0] != '\0' ? value : "default");
+		return limit;
+	}();
+	return resolved;
 }
 
 void PipelineCache::PrefetchQueue::StartWorkerLocked() {
 	m_workers.push_back(std::make_unique<Worker>());
 	auto* worker   = m_workers.back().get();
 	worker->thread = std::thread([this, worker] { WorkerLoop(*worker); });
+}
+
+bool PipelineCache::PrefetchQueue::QueueLocked(
+    Job&& job, std::vector<std::unique_ptr<Worker>>& retired) {
+	if (m_jobs.size() >= MaxJobs) {
+		return false;
+	}
+	m_jobs.push(std::move(job));
+	// Workers that already timed out are joined outside the lock.
+	for (auto iter = m_workers.begin(); iter != m_workers.end();) {
+		if (!(*iter)->finished) {
+			++iter;
+			continue;
+		}
+		retired.push_back(std::move(*iter));
+		iter = m_workers.erase(iter);
+	}
+	// More queued jobs than workers: start one per extra job, up to the host limit.
+	const auto limit = WorkerLimit();
+	while (m_jobs.size() > m_workers.size() && m_workers.size() < limit) {
+		StartWorkerLocked();
+	}
+	return true;
 }
 
 void PipelineCache::PrefetchQueue::EnqueueCompute(const ShaderModule& module) {
@@ -1478,30 +1521,14 @@ void PipelineCache::PrefetchQueue::EnqueueCompute(const ShaderModule& module) {
 	bool                                 dropped = false;
 	{
 		std::scoped_lock lock(m_mutex);
-		if (m_stopping || !m_requested.insert(module.id).second) {
+		if (m_stopping || !m_requested_compute.insert(module.id).second) {
 			return;
 		}
-		if (m_jobs.size() >= MaxJobs) {
+		if (!QueueLocked(Job {ComputeJob {.module = module}}, retired)) {
 			// A later lookahead may still find room once the workers drain the queue.
-			m_requested.erase(module.id);
+			m_requested_compute.erase(module.id);
 			dropped       = !m_full_logged;
 			m_full_logged = true;
-		} else {
-			m_jobs.push(module);
-			// Workers that already timed out are joined outside the lock.
-			for (auto iter = m_workers.begin(); iter != m_workers.end();) {
-				if (!(*iter)->finished) {
-					++iter;
-					continue;
-				}
-				retired.push_back(std::move(*iter));
-				iter = m_workers.erase(iter);
-			}
-			// More queued jobs than workers: start one per extra job, up to the host limit.
-			const auto limit = WorkerLimit();
-			while (m_jobs.size() > m_workers.size() && m_workers.size() < limit) {
-				StartWorkerLocked();
-			}
 		}
 	}
 	for (auto& worker: retired) {
@@ -1513,14 +1540,75 @@ void PipelineCache::PrefetchQueue::EnqueueCompute(const ShaderModule& module) {
 		PipelineCacheLog(
 		    "PSO prefetch: compile queue is full ({} jobs); dropping compute pipeline 0x{:016x}",
 		    MaxJobs, module.id);
+	} else {
+		m_ready.notify_all();
+	}
+	LogStatus();
+}
+
+void PipelineCache::PrefetchQueue::EnqueueGraphics(const GraphicsPipelineKey& key,
+                                                   const DrawRenderState&      state) {
+	// A build without a driver cache cannot create pipelines.
+	if (m_cache.m_driver_cache == nullptr) {
 		return;
 	}
-	m_ready.notify_all();
+	{
+		std::scoped_lock lock(m_cache.m_pipeline_mutex);
+		if (m_cache.m_graphics_pipelines.contains(key)) {
+			return;
+		}
+	}
+	const auto hash = GraphicsPipelineKeyHash {}(key);
+	// Repeated lookaheads of the same draw must not copy the stages again.
+	{
+		std::scoped_lock lock(m_mutex);
+		if (m_stopping || m_requested_graphics.contains(hash)) {
+			return;
+		}
+	}
+	// The lookahead only queues draws whose stages are all present.
+	GraphicsJob job;
+	job.key                  = key;
+	const auto vertex_stages = state.VertexStages();
+	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
+		job.stages[i]  = *vertex_stages[i].stage.module;
+		job.present[i] = true;
+	}
+	if (state.ps_active) {
+		job.stages[3]  = *state.ps_input_info.stage.module;
+		job.present[3] = true;
+	}
+	std::vector<std::unique_ptr<Worker>> retired;
+	bool                                 dropped = false;
+	{
+		std::scoped_lock lock(m_mutex);
+		if (m_stopping || !m_requested_graphics.insert(hash).second) {
+			return;
+		}
+		if (!QueueLocked(Job {std::move(job)}, retired)) {
+			m_requested_graphics.erase(hash);
+			dropped       = !m_full_logged;
+			m_full_logged = true;
+		}
+	}
+	for (auto& worker: retired) {
+		if (worker->thread.joinable()) {
+			worker->thread.join();
+		}
+	}
+	if (dropped) {
+		PipelineCacheLog(
+		    "PSO prefetch: compile queue is full ({} jobs); dropping graphics pipeline 0x{:016x}",
+		    MaxJobs, hash);
+	} else {
+		m_ready.notify_all();
+	}
+	LogStatus();
 }
 
 void PipelineCache::PrefetchQueue::WorkerLoop(Worker& worker) {
 	for (;;) {
-		ShaderModule module;
+		Job job;
 		{
 			std::unique_lock lock(m_mutex);
 			// The timeout is only observed under the lock, so a job that arrives meanwhile is
@@ -1531,50 +1619,114 @@ void PipelineCache::PrefetchQueue::WorkerLoop(Worker& worker) {
 				worker.finished = true;
 				break;
 			}
-			module = std::move(m_jobs.front());
+			job = std::move(m_jobs.front());
 			m_jobs.pop();
 		}
-		Compile(module);
+		std::visit([this](const auto& queued) { Compile(queued); }, job);
 	}
 }
 
-void PipelineCache::PrefetchQueue::Compile(const ShaderModule& module) {
+void PipelineCache::PrefetchQueue::Compile(const ComputeJob& job) {
 	if (m_cache.m_driver_cache == nullptr) {
 		return;
 	}
 	Pipeline pipeline;
 	// Speculative compiles report a driver failure instead of aborting the emulator.
-	if (!CreatePipelineInternal(m_cache.m_graphics, pipeline, module, m_cache.m_driver_cache,
+	if (!CreatePipelineInternal(m_cache.m_graphics, pipeline, job.module, m_cache.m_driver_cache,
 	                            true)) {
 		m_cache.DestroyPipeline(pipeline);
-		static std::atomic<uint32_t> failures = 0;
-		if (failures.fetch_add(1, std::memory_order_relaxed) < MaxPrefetchLogs) {
-			PipelineCacheLog("PSO prefetch: compute pipeline 0x{:016x} failed", module.id);
+		if (m_failed.fetch_add(1, std::memory_order_relaxed) < MaxPrefetchLogs) {
+			PipelineCacheLog("PSO prefetch: compute pipeline 0x{:016x} failed", job.module.id);
 		}
+		LogStatus();
 		return;
+	}
+	if (m_compiled_cs.fetch_add(1, std::memory_order_relaxed) < MaxPrefetchLogs) {
+		PipelineCacheLog("PSO prefetch: compute pipeline 0x{:016x} compiled", job.module.id);
 	}
 	bool published = false;
 	{
 		std::scoped_lock lock(m_cache.m_pipeline_mutex);
-		if (!m_cache.m_compute_pipelines.contains(module.id)) {
-			m_cache.m_compute_pipelines.emplace(module.id, std::move(pipeline));
+		if (!m_cache.m_compute_pipelines.contains(job.module.id)) {
+			m_cache.m_compute_pipelines.emplace(job.module.id, std::move(pipeline));
 			published = true;
 		}
 	}
 	if (!published) {
 		// The render path created the pipeline while the job compiled.
 		m_cache.DestroyPipeline(pipeline);
+	}
+	LogStatus();
+}
+
+void PipelineCache::PrefetchQueue::Compile(const GraphicsJob& job) {
+	if (m_cache.m_driver_cache == nullptr) {
 		return;
 	}
-	static std::atomic<uint32_t> compiled = 0;
-	if (compiled.fetch_add(1, std::memory_order_relaxed) < MaxPrefetchLogs) {
-		PipelineCacheLog("PSO prefetch: compute pipeline 0x{:016x} compiled", module.id);
+	std::array<const ShaderModule*, 4> stages {};
+	for (size_t i = 0; i < stages.size(); i++) {
+		if (job.present[i]) {
+			stages[i] = &job.stages[i];
+		}
 	}
+	Pipeline pipeline;
+	// Speculative compiles report a driver failure instead of aborting the emulator.
+	if (!CreatePipelineInternal(m_cache.m_graphics, pipeline, job.key, stages,
+	                            m_cache.m_driver_cache, true)) {
+		m_cache.DestroyPipeline(pipeline);
+		if (m_failed.fetch_add(1, std::memory_order_relaxed) < MaxPrefetchLogs) {
+			PipelineCacheLog("PSO prefetch: graphics pipeline 0x{:016x} failed",
+			                 GraphicsPipelineKeyHash {}(job.key));
+		}
+		LogStatus();
+		return;
+	}
+	if (m_compiled_gfx.fetch_add(1, std::memory_order_relaxed) < MaxPrefetchLogs) {
+		PipelineCacheLog("PSO prefetch: graphics pipeline 0x{:016x} compiled",
+		                 GraphicsPipelineKeyHash {}(job.key));
+	}
+	bool published = false;
+	{
+		std::scoped_lock lock(m_cache.m_pipeline_mutex);
+		if (!m_cache.m_graphics_pipelines.contains(job.key)) {
+			m_cache.m_graphics_pipelines.emplace(job.key, std::move(pipeline));
+			published = true;
+		}
+	}
+	if (!published) {
+		// The render path created the pipeline while the job compiled.
+		m_cache.DestroyPipeline(pipeline);
+	}
+	LogStatus();
+}
+
+void PipelineCache::PrefetchQueue::LogStatus() {
+	uint64_t workers   = 0;
+	uint64_t queue     = 0;
+	uint64_t requested = 0;
+	{
+		std::scoped_lock lock(m_mutex);
+		const auto       now = std::chrono::steady_clock::now();
+		if (now < m_next_status_log) {
+			return;
+		}
+		m_next_status_log = now + StatusInterval;
+		for (const auto& worker: m_workers) {
+			workers += worker->finished ? 0u : 1u;
+		}
+		queue     = m_jobs.size();
+		requested = m_requested_compute.size() + m_requested_graphics.size();
+	}
+	PipelineCacheLog(
+	    "PSO prefetch: workers={} queue={} compiled_gfx={} compiled_cs={} failed={} requested={}",
+	    workers, queue, m_compiled_gfx.load(std::memory_order_relaxed),
+	    m_compiled_cs.load(std::memory_order_relaxed), m_failed.load(std::memory_order_relaxed),
+	    requested);
 }
 
 void PipelineCache::PrefetchQueue::Stop() {
 	std::vector<std::unique_ptr<Worker>> workers;
-	std::queue<ShaderModule>             jobs;
+	std::queue<Job>                      jobs;
 	{
 		std::scoped_lock lock(m_mutex);
 		m_stopping = true;
