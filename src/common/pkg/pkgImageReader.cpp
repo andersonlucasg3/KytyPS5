@@ -4,6 +4,7 @@
 #include "common/pkg/packageError.h"
 #include "common/pkg/packageSource.h"
 #include "common/pkg/pkgDetect.h"
+#include "common/trace.h"
 
 #include <algorithm>
 #include <atomic>
@@ -39,9 +40,11 @@ bool StatsEnabled() {
 // queuing more workers than that limiter can serve.
 constexpr size_t kMaxParallelDecodeThreads = 4;
 
+// Opt-in until the concurrent decode path is proven safe in-game: the default is
+// the sequential path, and only KYTY_PKG_PARALLEL_DECODE=1 enables the fan-out.
 bool ParallelDecodeEnabled() {
 	const char* value = std::getenv("KYTY_PKG_PARALLEL_DECODE");
-	return value == nullptr || value[0] != '0';
+	return value != nullptr && value[0] == '1';
 }
 
 } // namespace
@@ -100,6 +103,8 @@ void PkgImageReader::PrintStats() const {
 }
 
 std::shared_ptr<const std::vector<uint8_t>> PkgImageReader::GetBlock(size_t index, bool readAhead) {
+	Common::Trace::Scope trace("pkg", "pkg.get_block");
+	trace.U("index", index).B("read_ahead", readAhead);
 	// The decoder runs only when the shared cache misses; a fresh BlockReader is
 	// created per decode so concurrent decodes of different blocks never share
 	// scratch state. The cache bounds how many of these run at once.
@@ -130,6 +135,10 @@ std::shared_ptr<const std::vector<uint8_t>> PkgImageReader::GetBlock(size_t inde
 	if (readAhead) {
 		m_stats.readAhead.fetch_add(1, std::memory_order_relaxed);
 	}
+	trace.B("hit", lookup.hit)
+	    .B("coalesced", lookup.coalesced)
+	    .B("decoded", lookup.decoded)
+	    .U("bytes", lookup.data ? lookup.data->size() : 0);
 	return std::move(lookup.data);
 }
 
@@ -250,6 +259,8 @@ std::vector<File::DirEntry> PkgImageReader::List(std::string_view member) {
 }
 
 uint64_t PkgImageReader::Read(uint64_t id, uint64_t offset, uint32_t size, void* data) {
+	Common::Trace::Scope trace("pkg", "pkg.read");
+	trace.U("id", id).U("offset", offset).U("size", size);
 	ClearError();
 	if (data == nullptr || size == 0 || !m_tree.IsFile(id)) {
 		return 0;
@@ -306,7 +317,9 @@ uint64_t PkgImageReader::Read(uint64_t id, uint64_t offset, uint32_t size, void*
 
 		const unsigned hw    = std::max(1u, std::thread::hardware_concurrency());
 		const size_t   lanes = std::min<size_t>({segments.size(), kMaxParallelDecodeThreads, hw});
+		trace.U("blocks", segments.size());
 		if (segments.size() > 1 && lanes > 1 && ParallelDecodeEnabled()) {
+			trace.B("parallel", true).U("lanes", lanes);
 			// Decode every block of the range concurrently, then copy in file
 			// order. ParallelFor caps the fan-out; the block cache limiter still
 			// caps how many decodes actually run at once.
@@ -342,6 +355,7 @@ uint64_t PkgImageReader::Read(uint64_t id, uint64_t offset, uint32_t size, void*
 				done += segment.length;
 			}
 		} else {
+			trace.B("parallel", false);
 			for (const Segment& segment: segments) {
 				auto decoded = GetBlock(segment.index);
 				std::memcpy(out + segment.outOffset, decoded->data() + segment.within,
@@ -373,15 +387,18 @@ uint64_t PkgImageReader::Read(uint64_t id, uint64_t offset, uint32_t size, void*
 			}
 		}
 	} catch (const PkgException& e) {
+		trace.U("bytes", done);
 		SetError(e.what());
 		return done;
 	} catch (const std::exception& e) {
+		trace.U("bytes", done);
 		SetError(e.what());
 		return done;
 	}
 	if (done != count) {
 		SetError("PKG inner image returned fewer bytes than asked for.");
 	}
+	trace.U("bytes", done);
 	return done;
 }
 

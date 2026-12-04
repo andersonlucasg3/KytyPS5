@@ -104,9 +104,27 @@ void PackageSource::ReadExactAt(void* data, uint64_t size, int64_t offset) const
 	CheckedRange(offset, size, m_length);
 	uint8_t* out = static_cast<uint8_t*>(data);
 	uint64_t done = 0;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// Every call owns its completion event. With hEvent left NULL the file handle
+	// itself signals completion, and concurrent reads of one package (parallel
+	// block decodes) then steal each other's completions: a read can observe a
+	// completed-looking OVERLAPPED with zero bytes and fail as a spurious EOF.
+	// A private event per call keeps the wait tied to this call's OVERLAPPED.
+	const HANDLE event = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	if (event == nullptr) {
+		throw PkgException(PkgError::Io, "PKG overlapped event creation failed.");
+	}
+	struct EventGuard {
+		HANDLE handle;
+		~EventGuard() { ::CloseHandle(handle); }
+	};
+	const EventGuard guard {event};
+#endif
 	while (done < size) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		OVERLAPPED overlapped {};
+		overlapped.hEvent = event;
+		::ResetEvent(event);
 		uint64_t position = static_cast<uint64_t>(offset) + done;
 		overlapped.Offset = static_cast<DWORD>(position & 0xFFFFFFFFu);
 		overlapped.OffsetHigh = static_cast<DWORD>((position >> 32) & 0xFFFFFFFFu);
