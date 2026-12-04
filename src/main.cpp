@@ -9,7 +9,10 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <filesystem>
+#include <string>
 #include <string_view>
 #include <vector>
 #include <magic_enum.hpp>
@@ -89,6 +92,8 @@ static void PrintUsage() {
 	::printf("  --printf-direction <value>           Silent, Console, or File.\n");
 	::printf("  --printf-output-file <path>          Guest printf output file.\n");
 	::printf("  --profile                            Enable the Tracy profiler.\n");
+	::printf("  -Trace, --trace                      Write a JSONL event trace to\n"
+	         "                                       .tools/trace (KYTY_TRACE_FILE).\n");
 	::printf("  --spirv-debug-printf                 Enable SPIR-V debug printf.\n");
 	::printf("  --readback-linear-images             Read back writable linear images on submit.\n");
 	::printf("  --readback-tiled-images              Read back small writable tiled images on submit.\n");
@@ -108,6 +113,34 @@ static void PrintUsage() {
 #endif
 	::printf("  --keymap <Control=Input>             DualSense mapping; may be repeated.\n");
 	::printf("  --rd                                 Enable RenderDoc capture.\n");
+}
+
+static void SetEnvironment(const char* name, const std::string& value) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	::_putenv_s(name, value.c_str());
+#else
+	::setenv(name, value.c_str(), 0);
+#endif
+}
+
+// -Trace keeps the trace opt-in but spares the caller the environment setup. An explicit
+// KYTY_TRACE_FILE/MIN_US wins, so traces can still be steered from a shell.
+static void EnableTrace() {
+	if (std::getenv("KYTY_TRACE_FILE") == nullptr) {
+		const auto now = std::time(nullptr);
+		std::tm    local {};
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		localtime_s(&local, &now);
+#else
+		localtime_r(&now, &local);
+#endif
+		char stamp[32] {};
+		std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &local);
+		SetEnvironment("KYTY_TRACE_FILE", std::string(".tools/trace/kyty_") + stamp + ".jsonl");
+	}
+	if (std::getenv("KYTY_TRACE_MIN_US") == nullptr) {
+		SetEnvironment("KYTY_TRACE_MIN_US", "1000");
+	}
 }
 
 static bool NextArg(int argc, char* argv[], int& index, std::string& out) {
@@ -245,6 +278,11 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 
 		if (arg == "--help" || arg == "-h") {
 			show_help = true;
+			continue;
+		}
+
+		if (arg == "-Trace" || arg == "--trace") {
+			options.trace_enabled = true;
 			continue;
 		}
 
@@ -503,6 +541,10 @@ static int Main(int argc, char* argv[]) {
 	if (show_help) {
 		PrintUsage();
 		return 0;
+	}
+
+	if (options.trace_enabled) {
+		EnableTrace();
 	}
 
 	Run(options);

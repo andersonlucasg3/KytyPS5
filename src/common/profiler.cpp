@@ -1,6 +1,7 @@
 #include "common/profiler.h"
 
 #include "common/emulatorConfig.h"
+#include "common/trace.h"
 
 #include <common/TracyProtocol.hpp>
 #include <common/TracyVersion.hpp>
@@ -10,6 +11,7 @@
 namespace Profiler {
 
 void SetThreadName(const char* name) {
+	Common::Trace::SetThreadName(name);
 	if (tracy::ProfilerAvailable() && name != nullptr) {
 		tracy::SetThreadName(name);
 	}

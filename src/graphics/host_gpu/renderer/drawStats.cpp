@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/drawStats.h"
 
 #include "common/logging/log.h"
+#include "common/trace.h"
 
 #include <atomic>
 #include <chrono>
@@ -67,6 +68,16 @@ void Raise(std::atomic<uint64_t>& counter, uint64_t value) noexcept {
 
 [[nodiscard]] double Ms(uint64_t ns) {
 	return static_cast<double>(ns) / 1.0e6;
+}
+
+// Trace names of the phases; spans go to the "draw" category and the traced duration is the same
+// delta the [DRAW] line aggregates.
+[[nodiscard]] const char* PhaseName(Phase phase) {
+	static constexpr const char* names[PhaseCount] = {
+	    "draw.prepare", "draw.programs", "draw.bindings", "draw.buffers", "draw.pipeline",
+	    "draw.create",  "draw.targets",  "draw.record",   "draw.flush"};
+	const auto index = static_cast<size_t>(phase);
+	return index < PhaseCount ? names[index] : "draw.unknown";
 }
 
 struct PhaseDelta {
@@ -214,6 +225,7 @@ void NotePhase(Phase phase, uint64_t ns) {
 	Add(stats.phase_ns[index], ns);
 	Add(stats.phase_count[index]);
 	Raise(stats.phase_peak[index], ns);
+	Common::Trace::SpanNs("draw", PhaseName(phase), NowNs() - ns, ns);
 }
 
 } // namespace Libs::Graphics::DrawStats

@@ -1,5 +1,7 @@
 #include "common/pkg/pkgBlockCache.h"
 
+#include "common/trace.h"
+
 #include <algorithm>
 #include <thread>
 #include <utility>
@@ -80,6 +82,8 @@ void PkgBlockCache::InsertLocked(const PkgBlockKey& key, Block data) {
 }
 
 PkgBlockCache::Lookup PkgBlockCache::GetOrDecode(const PkgBlockKey& key, const Decoder& decode) {
+	Common::Trace::Scope trace("pkg", "pkg.cache");
+	trace.U("pkg", key.package_id).U("block", key.block_index);
 	// Phase 1: cache hit or join an in-flight decode. The cache lock is never
 	// held while decoding or while waiting on the decode semaphore.
 	{
@@ -88,6 +92,7 @@ PkgBlockCache::Lookup PkgBlockCache::GetOrDecode(const PkgBlockKey& key, const D
 		if (cached != m_cache.end()) {
 			TouchLocked(cached->second, key);
 			++m_stats.hits;
+			trace.B("hit", true);
 			return Lookup {cached->second.data, true, false, false};
 		}
 
@@ -96,6 +101,7 @@ PkgBlockCache::Lookup PkgBlockCache::GetOrDecode(const PkgBlockKey& key, const D
 		if (inFlight != m_inFlight.end()) {
 			auto state = inFlight->second;
 			++m_stats.coalesced_waits;
+			trace.B("coalesced", true);
 			// No busy-wait: the first decoder signals done under this mutex.
 			state->cv.wait(lock, [&state] { return state->done; });
 			auto       error = state->error;
@@ -151,6 +157,7 @@ PkgBlockCache::Lookup PkgBlockCache::GetOrDecode(const PkgBlockKey& key, const D
 		if (error) {
 			std::rethrow_exception(error);
 		}
+		trace.B("decoded", true).U("bytes", data ? data->size() : 0);
 		return Lookup {std::move(data), false, false, true};
 	}
 }

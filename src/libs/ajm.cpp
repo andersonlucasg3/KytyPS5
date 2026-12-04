@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/logging/log.h"
+#include "common/trace.h"
 #include "libs/ajm/aac_decoder.h"
 #include "libs/ajm/atrac9_decoder.h"
 #include "libs/ajm/decoder.h"
@@ -871,6 +872,22 @@ int KYTY_SYSV_ABI AjmBatchJobDecodeSplit(AjmBatchInfo* info, uint32_t instance,
                                          void* result) {
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
+
+	Common::Trace::Scope trace("audio", "audio.ajm_decode_split");
+	trace.U("instance", instance)
+	    .U("in_buffers", input_buffers_num)
+	    .U("out_buffers", output_buffers_num);
+	if (trace.Active()) {
+		size_t in_bytes  = 0;
+		size_t out_bytes = 0;
+		for (size_t i = 0; i < input_buffers_num; ++i) {
+			in_bytes += input_buffers[i].size;
+		}
+		for (size_t i = 0; i < output_buffers_num; ++i) {
+			out_bytes += output_buffers[i].size;
+		}
+		trace.U("in_bytes", in_bytes).U("out_bytes", out_bytes);
+	}
 
 	const auto decode_result = AjmDecodeSplitInstance(instance, input_buffers, input_buffers_num,
 	                                                  output_buffers, output_buffers_num, true);

@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/trace.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/gpu_format.h"
 
@@ -238,6 +239,10 @@ static uint32_t FirstTailLevel(const MipTailLayout& tail, uint32_t width, uint32
 
 bool TileGetTextureBlockLayout(Prospero::BufferFormat format, Prospero::TileMode tile, bool volume,
                                TileTextureBlockLayout& out) {
+	Common::Trace::Scope trace("render", "tile.block_layout");
+	trace.U("fmt", static_cast<uint64_t>(format))
+	    .U("tile", static_cast<uint64_t>(tile))
+	    .B("volume", volume);
 	TileBlockFamily family = TileBlockFamily::Count;
 	switch (tile) {
 		case Prospero::TileMode::kStandard256B:
@@ -279,6 +284,15 @@ bool TileGetTextureBlockLayout(Prospero::BufferFormat format, Prospero::TileMode
 
 bool TileGetTiledTextureLayout(const TileSurfaceDescription& description, TileSurfaceLayout& out,
                                TileMipLayout* mips) {
+	Common::Trace::Scope trace("render", "tile.tiled_layout");
+	trace.U("fmt", static_cast<uint64_t>(description.format))
+	    .U("tile", static_cast<uint64_t>(description.tile_mode))
+	    .U("dim", static_cast<uint64_t>(description.dimension))
+	    .U("w", description.width)
+	    .U("h", description.height)
+	    .U("depth", description.depth)
+	    .U("levels", description.levels)
+	    .U("layers", description.layers);
 	bool volume = false;
 	switch (description.dimension) {
 		case TileSurfaceDimension::Dim2D: break;

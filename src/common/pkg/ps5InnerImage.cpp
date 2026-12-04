@@ -2,6 +2,7 @@
 
 #include "common/pkg/krakenDecoder.h"
 #include "common/pkg/packageError.h"
+#include "common/trace.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -589,12 +590,18 @@ void Ps5InnerImage::BlockReader::LoadBlock(size_t index) {
 }
 
 void Ps5InnerImage::BlockReader::DecodeBlock(size_t index, std::span<uint8_t> destination) {
-	const UBlock& block = m_owner.GetBlock(index);
+	Common::Trace::Scope trace("pkg", "pkg.decode_block");
+	const UBlock&        block = m_owner.GetBlock(index);
+	trace.U("index", index)
+	    .U("compressed", block.compressed)
+	    .U("uncompressed", block.uncompressed)
+	    .U("flags", block.flags);
 	if (destination.size() != block.uncompressed) {
 		PkgFail(PkgError::Corrupt, "The destination does not match the inner block size.");
 	}
 	if (block.compressed == 0) {
 		// A sparse block reads as zeros and loads no stored bytes.
+		trace.B("sparse", true);
 		std::fill(destination.begin(), destination.end(), uint8_t{0});
 		return;
 	}
@@ -604,9 +611,11 @@ void Ps5InnerImage::BlockReader::DecodeBlock(size_t index, std::span<uint8_t> de
 	m_owner.m_image.ReadExactAt(m_payload.data(), m_payload.size(), block.onDisk);
 	if (m_payload.size() == destination.size()) {
 		// Stored block (including blocks marked Kraken but kept raw).
+		trace.B("stored", true);
 		std::copy(m_payload.begin(), m_payload.end(), destination.begin());
 		return;
 	}
+	trace.B("kraken", true);
 	// Kraken block: decode with the verified general single-chunk path. Any
 	// unverified variant or corrupt input propagates as an exception; no zeros
 	// or partial bytes are substituted. The suffix keeps the NAPS geometry in

@@ -19,6 +19,8 @@ struct RunOptions {
 	// Optional PS5 update package streamed as an overlay over the base game.
 	// Empty when no update is supplied (--update omitted).
 	std::filesystem::path update_pkg;
+	// -Trace: point KYTY_TRACE_FILE at .tools/trace and start the JSONL event trace.
+	bool                  trace_enabled = false;
 };
 
 void Run(const RunOptions& options);

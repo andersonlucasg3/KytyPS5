@@ -6,6 +6,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/trace.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -420,6 +421,14 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 }
 
 void TextureCache::ValidateImageDesc(const ImageDesc& desc) const {
+	Common::Trace::Scope trace("render", "texture.validate_desc");
+	trace.U("fmt", static_cast<uint64_t>(desc.view_info.format))
+	    .U("type", static_cast<uint64_t>(desc.type))
+	    .U("levels", desc.view_info.level_count)
+	    .U("layers", desc.view_info.layer_count)
+	    .U("base_level", desc.view_info.base_level)
+	    .U("base_layer", desc.view_info.base_layer)
+	    .U("bytes", desc.info.data.size);
 	ImageOps::Validate(desc.info);
 	if (desc.view_info.format == vk::Format::eUndefined || desc.view_info.level_count == 0 ||
 	    desc.view_info.layer_count == 0 ||
@@ -1032,6 +1041,11 @@ void TextureCache::InitializeImage(ImageId id) {
 
 void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
                                        uint32_t metadata_base_layer) {
+	Common::Trace::Scope trace("render", "texture.materialize_clear");
+	trace.U("id", id.index)
+	    .U("kind", static_cast<uint64_t>(desc.info.metadata.kind))
+	    .U("meta_bytes", desc.info.metadata.range.size)
+	    .U("base_layer", metadata_base_layer);
 	if (desc.info.metadata.kind != ImageMetadataKind::Dcc &&
 	    desc.info.metadata.kind != ImageMetadataKind::Cmask) {
 		return;
