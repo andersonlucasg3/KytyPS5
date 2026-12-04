@@ -36,15 +36,11 @@ uint64_t NowMs() {
 } // namespace
 
 bool AsyncShaderCompileEnabled() {
+	// On by default: a shader miss must not stall the render thread while the workers translate.
+	// KYTY_ASYNC_SHADER_COMPILE=0 restores the inline path for an A/B.
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_ASYNC_SHADER_COMPILE");
-		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
-			return false;
-		}
-		LOGF("Async shader compile: graphics shader translation moved to worker threads "
-		     "(KYTY_ASYNC_SHADER_COMPILE=%s)\n",
-		     value);
-		return true;
+		return value == nullptr || std::strcmp(value, "0") != 0;
 	}();
 	return enabled;
 }
