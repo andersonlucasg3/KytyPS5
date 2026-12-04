@@ -50,6 +50,9 @@ private:
 	bool                      m_chain         = false;
 	bool                      m_suspended     = false;
 	bool                      m_made_progress = false;
+	// Copies of indirect command buffers made when command snapshotting is on. Growing the outer
+	// vector moves the inner ones without moving their allocations, so cursor spans stay valid.
+	std::vector<std::vector<uint32_t>> m_owned_buffers;
 };
 
 class CommandProcessor {

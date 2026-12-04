@@ -24,7 +24,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -36,6 +39,83 @@ namespace Libs::Graphics {
 
 static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
+
+namespace {
+
+constexpr auto SnapshotLogInterval = std::chrono::seconds {5};
+
+// Totals since the first snapshot; the line itself is rate limited, so the counters are the only
+// per-copy work. Leaked on purpose, like the other diagnostics: guest threads keep submitting
+// while exit runs static destructors.
+struct CommandSnapshotStats {
+	std::atomic<uint64_t> snapshots {0};
+	std::atomic<uint64_t> bytes {0};
+	std::atomic<int64_t>  last_log_ns {0};
+};
+
+[[nodiscard]] int64_t SteadyClockNs() {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+	           std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+
+CommandSnapshotStats& GetCommandSnapshotStats() {
+	static auto* stats = [] {
+		auto* created        = new CommandSnapshotStats;
+		created->last_log_ns = SteadyClockNs();
+		return created;
+	}();
+	return *stats;
+}
+
+bool CommandSnapshotsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SNAPSHOT_COMMANDS");
+		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+			return false;
+		}
+		LOGF("GPU: command buffers are copied at submission (KYTY_SNAPSHOT_COMMANDS=%s)\n", value);
+		return true;
+	}();
+	return enabled;
+}
+
+void MaybeLogCommandSnapshots(CommandSnapshotStats& stats) {
+	const auto now  = SteadyClockNs();
+	auto       last = stats.last_log_ns.load(std::memory_order_relaxed);
+	const auto interval_ns =
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(SnapshotLogInterval).count();
+	if (now - last < interval_ns ||
+	    !stats.last_log_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+		return;
+	}
+	const auto snapshots = stats.snapshots.load(std::memory_order_relaxed);
+	const auto bytes     = stats.bytes.load(std::memory_order_relaxed);
+	const auto average   = snapshots == 0 ? 0.0
+	                                       : static_cast<double>(bytes) /
+	                                             static_cast<double>(snapshots) / 1024.0;
+	LOGF("[CMD] snapshots=%" PRIu64 " bytes=%" PRIu64 " (%.2f MiB) avg=%.1f KiB\n", snapshots,
+	     bytes, static_cast<double>(bytes) / (1024.0 * 1024.0), average);
+}
+
+// Copies a guest command buffer into `storage` and points `commands` at the copy. `storage` is a
+// vector member of the submission or the PM4 execution; moving it transfers the allocation, so the
+// span survives the submission being moved between the queue and the GPU thread.
+void SnapshotCommandBuffer(std::vector<uint32_t>& storage, std::span<const uint32_t>& commands) {
+	if (!CommandSnapshotsEnabled()) {
+		return;
+	}
+	storage.assign(commands.begin(), commands.end());
+	commands = std::span<const uint32_t> {storage};
+
+	auto&      stats = GetCommandSnapshotStats();
+	const auto bytes = static_cast<uint64_t>(storage.size()) * sizeof(uint32_t);
+	stats.snapshots.fetch_add(1, std::memory_order_relaxed);
+	stats.bytes.fetch_add(bytes, std::memory_order_relaxed);
+	MaybeLogCommandSnapshots(stats);
+}
+
+} // namespace
 
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
@@ -118,6 +198,7 @@ void GuestGpu::Submit(std::span<const uint32_t> commands) {
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 0;
 	submission.commands = commands;
+	SnapshotCommandBuffer(submission.owned_commands, submission.commands);
 	Enqueue(std::move(submission));
 }
 
@@ -131,6 +212,7 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 1 + compute_queue;
 	submission.commands = commands;
+	SnapshotCommandBuffer(submission.owned_commands, submission.commands);
 	Enqueue(std::move(submission));
 }
 
@@ -566,6 +648,11 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands, bool chain) {
 	EXIT_IF(g_current_execution == nullptr);
 	EXIT_IF(!g_current_execution->m_next_buffer.empty());
+	// A chained or called buffer reuses guest memory the parser may race with; keep a copy owned by
+	// the execution so the buffer stack never reads it again.
+	if (CommandSnapshotsEnabled()) {
+		SnapshotCommandBuffer(g_current_execution->m_owned_buffers.emplace_back(), commands);
+	}
 	g_current_execution->m_next_buffer = commands;
 	g_current_execution->m_chain       = chain;
 }
