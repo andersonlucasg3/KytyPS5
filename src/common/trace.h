@@ -58,6 +58,8 @@ private:
 // RAII span. The duration is measured with steady_clock and only queued when it reaches
 // KYTY_TRACE_MIN_US. Args can be filled as they become known through the builder methods, which is
 // how a call site reports values derived after the entry timestamp.
+// The constructor's `args` copy is not guarded: a default-constructed Args copies nothing, while a
+// caller that fills an Args before the scope already paid for the values it passes in.
 class Scope final {
 public:
 	explicit Scope(const char* category, const char* name, const Args& args = {});
@@ -66,20 +68,30 @@ public:
 	Scope(const Scope&)            = delete;
 	Scope& operator=(const Scope&) = delete;
 
+	// Telemetry only: nothing is stored while the scope is inactive (tracing off or the category is
+	// filtered), so hot call sites keep their chain without paying for the argument writes.
 	Scope& I(const char* key, int64_t value) {
-		m_args.I(key, value);
+		if (m_active) {
+			m_args.I(key, value);
+		}
 		return *this;
 	}
 	Scope& U(const char* key, uint64_t value) {
-		m_args.U(key, value);
+		if (m_active) {
+			m_args.U(key, value);
+		}
 		return *this;
 	}
 	Scope& S(const char* key, const char* value) {
-		m_args.S(key, value);
+		if (m_active) {
+			m_args.S(key, value);
+		}
 		return *this;
 	}
 	Scope& B(const char* key, bool value) {
-		m_args.B(key, value);
+		if (m_active) {
+			m_args.B(key, value);
+		}
 		return *this;
 	}
 
