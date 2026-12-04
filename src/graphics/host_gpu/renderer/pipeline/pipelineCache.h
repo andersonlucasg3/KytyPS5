@@ -266,6 +266,16 @@ public:
 private:
 	friend struct PipelineCacheTestAccess;
 
+	// What RequestShaderTranslation did; defined and used by pipelineAsync.cpp.
+	enum class ShaderTranslationRequest : uint8_t {
+		Unavailable, // not queued: translate on the render thread
+		Pending,     // a worker is translating it: the draw is skipped
+		Posted,      // first request: the translation is queued, the draw is skipped
+	};
+
+	// The state KYTY_ASYNC_SHADER_COMPILE adds, defined in pipelineAsync.h.
+	struct AsyncShaderCompile;
+
 	struct Program {
 		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
 		ShaderRecompiler::IR::ResourcePlan           resource_plan;
@@ -464,6 +474,9 @@ private:
 
 	GraphicContext&                        m_graphics;
 	ShaderRecompiler::IR::ImageHeapSource* m_image_heap;
+	// The program cache, the module counters and the lookup key are render-thread state. The
+	// async translation workers get copies of a stage's key and inputs and write only their
+	// results; PumpAsync and the draw that takes a result touch this cache on the render thread.
 	std::unordered_map<ProgramKey, Program, ProgramKeyHash> m_program_cache;
 	// Modules compiled per stage.
 	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};
@@ -483,6 +496,8 @@ private:
 	std::mutex m_pipeline_mutex;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
+	// Translates graphics stages on workers; null unless KYTY_ASYNC_SHADER_COMPILE is set.
+	std::unique_ptr<AsyncShaderCompile> m_async_shader;
 	// Declared last, so its workers stop before the pipelines and modules they use go away.
 	PrefetchQueue m_prefetch;
 
@@ -508,6 +523,18 @@ private:
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,
 	                            ShaderRecompiler::IR::PushData::Window push_data);
+
+	// pipelineAsync.cpp
+	void PumpAsync();
+	// Queues the translation of a graphics stage. Unavailable means the caller must translate on
+	// this thread, as it did before the environment variable existed.
+	template <typename InputInfo>
+	[[nodiscard]] ShaderTranslationRequest RequestShaderTranslation(
+	    const ProgramKey& key, const ShaderParams& params, const InputInfo& input_info,
+	    const ShaderRecompiler::CompileOptions& options);
+	// Takes the finished translation of `key`, with the resource plan extracted from it.
+	[[nodiscard]] std::unique_ptr<ShaderRecompiler::TranslateResult>
+	TakeShaderTranslation(const ProgramKey& key, ShaderRecompiler::IR::ResourcePlan& plan);
 	void InitializeDriverCache();
 	// Destroys the pipeline and the layouts it owns.
 	void DestroyPipeline(Pipeline& pipeline);

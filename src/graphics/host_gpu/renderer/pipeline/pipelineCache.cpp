@@ -15,7 +15,9 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineAsync.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/pipeline/skippedDraws.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -455,6 +457,44 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	options.back_code       = params.back_code;
 	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
+
+	// KYTY_ASYNC_SHADER_COMPILE: a graphics stage the cache does not hold is translated by a
+	// worker, and this draw is skipped until a later frame takes the result. The translation only
+	// needs the stage's static state, so the worker sees a copy of it; compiling the module and
+	// materializing this draw's resources stay here. A stage with GPU-selected calls (compute
+	// only) re-translates the render thread's linked source, so it always stays on this thread.
+	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		const bool inline_translation =
+		    entry != m_program_cache.end() && entry->second.call_source != nullptr;
+		if (m_async_shader != nullptr && !inline_translation) {
+			ShaderRecompiler::IR::ResourcePlan plan;
+			if (auto translated = TakeShaderTranslation(m_lookup_key, plan); translated != nullptr) {
+				if (entry == m_program_cache.end()) {
+					entry = m_program_cache.emplace(m_lookup_key, Program {
+					    .resource_plan = std::move(plan),
+					}).first;
+					auto& program = entry->second;
+					EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
+					    program.resource_plan, runtime, program.resources, program.specialization));
+				}
+				return bind(CompileModule(entry->second, entry->first, options,
+				                          std::move(*translated), push_data));
+			}
+			switch (RequestShaderTranslation(m_lookup_key, params, input_info, options)) {
+				case ShaderTranslationRequest::Posted:
+					if (entry == m_program_cache.end()) {
+						DumpShader(params.code,
+						           fmt::format("original/{}_{:016x}.bin",
+						                       ShaderRecompiler::StageName(options.stage),
+						                       params.hash));
+					}
+					return nullptr;
+				case ShaderTranslationRequest::Pending: return nullptr;
+				case ShaderTranslationRequest::Unavailable: break;
+			}
+		}
+	}
+
 	ShaderRecompiler::ShaderSource source;
 	if (entry == m_program_cache.end()) {
 		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
@@ -512,12 +552,22 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
 	WarmUp(shader_store);
+	if (AsyncShaderCompileEnabled()) {
+		const auto threads = AsyncShaderWorkerCount();
+		m_async_shader     = std::make_unique<AsyncShaderCompile>(threads);
+		LOGF("Async shader compile: %u worker threads\n", threads);
+	}
 	// Warm-up creations are not counted; the first [PIPE] line covers the interval after it.
 	m_stats.reported_at = std::chrono::steady_clock::now();
 	m_stats_thread = std::jthread([this](std::stop_token stop) { PipeStatsLoop(stop); });
 }
 
 PipelineCache::~PipelineCache() {
+	// A translating worker only reads its own copy of the stage inputs, but stop it before the
+	// caches it was requested for go away.
+	if (m_async_shader != nullptr) {
+		m_async_shader->workers.Stop();
+	}
 	// The [PIPE] logger reads the pipeline maps and the prefetch counters, so it stops first.
 	m_stats_thread.request_stop();
 	m_stats_thread.join();
@@ -708,6 +758,8 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 void PipelineCache::GetGraphicsPrograms(const HW::Context&    context,
                                         const HW::UserConfig& user_config,
                                         const HW::Shader& shaders, DrawRenderState& state) {
+	// Apply the translations the workers finished; the draw below may be waiting for one.
+	PumpAsync();
 	const auto& sh                  = context.GetShaderRegisters();
 	const auto& vertex_regs         = shaders.GetVs();
 	const auto& pixel_regs          = shaders.GetPs();
@@ -923,24 +975,42 @@ void PipelineCache::GetGraphicsPrograms(const HW::Context&    context,
 	}
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
+	// GetProgram returns null for a stage a worker is still translating, and for a stage the
+	// cache-only lookahead does not hold. The former skips the draw after trying every stage, so
+	// their translations run in parallel; the latter returns right away, as before.
+	bool ready = true;
 	if (pixel_active) {
 		const auto* pixel_module = GetProgram(pixel_params, pixel_info, push_data);
 		// The lookahead skips the event when a stage is not cached; the real path never gets null.
 		if (pixel_module == nullptr) {
-			return;
-		}
-		for (const auto& output: pixel_module->info.info.outputs) {
-			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
-			    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
-				state.mrt_mask |= 1u << output.location;
+			if (m_async_shader == nullptr || LookaheadCacheOnly()) {
+				return;
 			}
+			ready = false;
+		} else {
+			for (const auto& output: pixel_module->info.info.outputs) {
+				if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
+				    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
+					state.mrt_mask |= 1u << output.location;
+				}
+			}
+			state.mrt_mask &= color_output_mask;
 		}
-		state.mrt_mask &= color_output_mask;
 	}
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
 		if (GetProgram(vertex_params[i], vertex_info[i], push_data) == nullptr) {
-			return;
+			if (m_async_shader == nullptr || LookaheadCacheOnly()) {
+				return;
+			}
+			ready = false;
 		}
+	}
+	if (!ready) {
+		// PrepareDrawRenderState skips a draw without a vertex module. A stage behind the missing
+		// one must not leave the draw with a partial stage list, which would build a pipeline
+		// with the wrong stages.
+		vertex_info[0].stage = {};
+		NoteDrawSkippedForShaders();
 	}
 }
 
