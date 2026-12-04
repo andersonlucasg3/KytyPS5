@@ -47,6 +47,28 @@ bool ParallelDecodeEnabled() {
 	return value != nullptr && value[0] == '1';
 }
 
+// Asynchronous read-ahead: the guest thread keeps serving block n while the pool
+// decodes the blocks after it. One block per read is consumed and up to
+// kReadAheadBlocks are queued, which at 256 KiB per block keeps the pool ahead
+// without letting a streaming read speculate far into the file.
+constexpr int    kReadAheadBlocks    = 8;
+constexpr size_t kPrefetchQueueLimit = 8;
+constexpr size_t kPrefetchWorkers    = 2;
+
+// Blocks read ahead by the legacy synchronous path, kept for A/B through
+// KYTY_PKG_ASYNC_READAHEAD=0.
+constexpr int kLegacyReadAheadBlocks = 2;
+
+// On unless KYTY_PKG_ASYNC_READAHEAD=0. Read once: the read path asks on every
+// call and the setting cannot change at runtime.
+bool AsyncReadAheadEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PKG_ASYNC_READAHEAD");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
 } // namespace
 
 PkgImageReader::PkgImageReader(std::unique_ptr<Ps5Package> package, PkgNodeTree tree,
@@ -61,6 +83,9 @@ PkgImageReader::PkgImageReader(std::unique_ptr<Ps5Package> package, PkgNodeTree 
 }
 
 PkgImageReader::~PkgImageReader() {
+	// The prefetch workers capture `this`: they must be joined before any member
+	// they use is destroyed, and before the stats are printed.
+	StopPrefetcher();
 	if (StatsEnabled()) {
 		PrintStats();
 	}
@@ -143,7 +168,65 @@ std::shared_ptr<const std::vector<uint8_t>> PkgImageReader::GetBlock(size_t inde
 }
 
 void PkgImageReader::Prefetch(size_t index) {
+	StartPrefetcher();
+	std::lock_guard lock(m_prefetchMutex);
+	if (m_prefetchQueue.size() >= kPrefetchQueueLimit) {
+		return;
+	}
+	m_prefetchQueue.push_back(index);
+	m_prefetchCv.notify_one();
+}
+
+void PkgImageReader::PrefetchSync(size_t index) {
 	(void)GetBlock(index, true);
+}
+
+void PkgImageReader::StartPrefetcher() {
+	std::lock_guard lock(m_prefetchMutex);
+	if (!m_prefetchWorkers.empty()) {
+		return;
+	}
+	for (size_t i = 0; i < kPrefetchWorkers; ++i) {
+		m_prefetchWorkers.emplace_back([this](std::stop_token stop) { PrefetchLoop(stop); });
+	}
+}
+
+void PkgImageReader::PrefetchLoop(std::stop_token stop) {
+	Common::Trace::SetThreadName("Thread_PkgPrefetch");
+	for (;;) {
+		size_t index = 0;
+		{
+			std::unique_lock lock(m_prefetchMutex);
+			m_prefetchCv.wait(lock, [this, &stop] {
+				return m_prefetchStop || stop.stop_requested() || !m_prefetchQueue.empty();
+			});
+			if (m_prefetchStop || stop.stop_requested()) {
+				return;
+			}
+			index = m_prefetchQueue.front();
+			m_prefetchQueue.pop_front();
+		}
+		// A prefetch is speculative: a decode failure must not kill the worker or
+		// mask the error. The read that actually needs the block goes through the
+		// cache again and reports its own failure.
+		try {
+			(void)GetBlock(index, /*readAhead=*/true);
+		} catch (...) {
+		}
+	}
+}
+
+void PkgImageReader::StopPrefetcher() {
+	{
+		std::lock_guard lock(m_prefetchMutex);
+		m_prefetchStop = true;
+	}
+	m_prefetchCv.notify_all();
+	for (auto& worker: m_prefetchWorkers) {
+		worker.request_stop();
+		worker.join();
+	}
+	m_prefetchWorkers.clear();
 }
 
 std::shared_ptr<PkgImageReader> PkgImageReader::Open(std::unique_ptr<Ps5Package> package,
@@ -373,16 +456,22 @@ uint64_t PkgImageReader::Read(uint64_t id, uint64_t offset, uint32_t size, void*
 			m_cursors[id] = static_cast<uint64_t>(end);
 		}
 		if (sequential && position < fileEnd) {
-			// Two blocks past the current position are enough to hide the decode
-			// latency of the next read without speculating far into the file.
-			constexpr int kReadAheadBlocks = 2;
-			int scheduled = 0;
-			int64_t ahead = position;
-			while (scheduled < kReadAheadBlocks && ahead < fileEnd) {
+			// Reading past the current block is what hides the next decode. The
+			// asynchronous path only queues the blocks and the pool decodes them;
+			// the legacy path decodes them inline (KYTY_PKG_ASYNC_READAHEAD=0).
+			const bool asyncAhead = AsyncReadAheadEnabled();
+			const int  blocks     = asyncAhead ? kReadAheadBlocks : kLegacyReadAheadBlocks;
+			int        scheduled  = 0;
+			int64_t    ahead      = position;
+			while (scheduled < blocks && ahead < fileEnd) {
 				const size_t index = m_image->FindBlock(ahead);
-				Prefetch(index);
-				ahead = m_image->GetBlock(index).logical +
-				        m_image->GetBlock(index).uncompressed;
+				const auto&  block = m_image->GetBlock(index);
+				if (asyncAhead) {
+					Prefetch(index);
+				} else {
+					PrefetchSync(index);
+				}
+				ahead = block.logical + block.uncompressed;
 				++scheduled;
 			}
 		}

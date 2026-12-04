@@ -12,12 +12,15 @@
 #include "common/pkg/ps5Package.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -87,8 +90,23 @@ private:
 	std::mutex                            m_readAheadMutex;
 	std::unordered_map<uint64_t, uint64_t> m_cursors;
 
+	// Asynchronous read-ahead: Read queues the blocks just past the range it
+	// served and these workers decode them into the shared block cache, so the
+	// guest thread only waits when it catches up with the queue. Jobs carry
+	// `this` plus a block index, so the pool is stopped before destruction.
+	std::mutex              m_prefetchMutex;
+	std::condition_variable m_prefetchCv;
+	std::deque<size_t>      m_prefetchQueue;
+	bool                    m_prefetchStop = false;
+	// Declared last, so the workers are joined before the state they use dies.
+	std::vector<std::jthread> m_prefetchWorkers;
+
 	std::shared_ptr<const std::vector<uint8_t>> GetBlock(size_t index, bool readAhead = false);
 	void                                        Prefetch(size_t index);
+	void                                        PrefetchSync(size_t index);
+	void                                        StartPrefetcher();
+	void                                        PrefetchLoop(std::stop_token stop);
+	void                                        StopPrefetcher();
 	void                                        PrintStats() const;
 };
 
