@@ -3,7 +3,9 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/gpuTrace.h"
+#include "graphics/host_gpu/renderer/gpuWaitStats.h"
 
 #include <algorithm>
 #include <optional>
@@ -143,11 +145,13 @@ void CommandScheduler::Flush() {
 }
 
 void CommandScheduler::Flush(SubmitInfo& submit) {
+	const DrawStats::ScopedTimer timer(DrawStats::Phase::Flush);
 	Submit(submit);
 	BeginNext();
 }
 
 void CommandScheduler::Finish() {
+	const GpuWaitStats::ScopedTimer timer(GpuWaitStats::Point::CommandFinish);
 	CheckActive();
 	if (!m_command.IsInvalid()) {
 		Submit();
@@ -158,6 +162,7 @@ void CommandScheduler::Finish() {
 }
 
 void CommandScheduler::Wait(uint64_t tick) {
+	const GpuWaitStats::ScopedTimer timer(GpuWaitStats::Point::CommandWait);
 	EXIT_IF(tick > CurrentTick());
 	if (tick == CurrentTick()) {
 		CheckActive();
@@ -283,6 +288,7 @@ void CommandScheduler::DrainPriorityOperations() {
 
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	EXIT_IF(g_deferred_callback_scheduler == this);
+	const GpuWaitStats::ScopedTimer timer(GpuWaitStats::Point::WaitPriorityOperations);
 	std::unique_lock lock(m_operation_mutex);
 	m_operation_available.wait(lock, [this, tick] {
 		const bool active_before_or_at =
@@ -359,6 +365,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		result = graphics.queue.submit(1, &submit_info, nullptr);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
+	GpuWaitStats::NoteSubmit();
 
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);

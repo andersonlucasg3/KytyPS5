@@ -11,6 +11,7 @@
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
@@ -66,6 +67,48 @@ std::chrono::seconds ConfiguredDriverCacheSaveInterval() {
 
 // Logs about prefetched pipelines stop after this many of each outcome.
 constexpr uint32_t MaxPrefetchLogs = 32;
+
+// Spacing of the [PIPE] line, and how many duplicate creations it spells out.
+constexpr auto     PipeStatusInterval = std::chrono::seconds {5};
+constexpr uint32_t MaxDuplicateLogs   = 32;
+
+// Compact stage, rendering and static state for the duplicate log and the [PIPE] top list.
+std::string StageSummary(const std::array<uint64_t, 4>& stage_ids) {
+	constexpr std::array<const char*, 4> names {"vs", "hs", "tes", "ps"};
+	std::string                          text;
+	for (size_t i = 0; i < names.size(); i++) {
+		if (stage_ids[i] == 0) {
+			continue;
+		}
+		text += fmt::format("{}{}=0x{:016x}", text.empty() ? "" : ",", names[i], stage_ids[i]);
+	}
+	return text.empty() ? "none" : text;
+}
+
+std::string RenderingSummary(const PipelineRenderingState& rendering) {
+	std::string colors;
+	for (uint32_t i = 0; i < std::min<uint32_t>(rendering.color_count, RENDER_COLOR_ATTACHMENTS_MAX);
+	     i++) {
+		colors += fmt::format("{}{}", i == 0 ? "" : ",", vk::to_string(rendering.color_formats[i]));
+	}
+	return fmt::format("colors={}[{}] depth={} stencil={}", rendering.color_count, colors,
+	                   vk::to_string(rendering.depth_format),
+	                   vk::to_string(rendering.stencil_format));
+}
+
+std::string StaticParamsSummary(const PipelineStaticParameters& params) {
+	uint32_t blend = 0;
+	uint32_t mask  = 0;
+	for (uint32_t i = 0; i < RENDER_COLOR_ATTACHMENTS_MAX; i++) {
+		blend |= params.blend_enable[i] ? 1u << i : 0u;
+		mask |= params.color_mask[i] << (i * 4);
+	}
+	return fmt::format(
+	    "topo={} patch={} samples={} restart={} shading={} a2c={} blend=0x{:02x} mask=0x{:08x}",
+	    vk::to_string(params.topology), params.patch_control_points, params.samples,
+	    params.primitive_restart_enable, params.sample_shading_enable,
+	    params.alpha_to_coverage_enable, blend, mask);
+}
 
 uint8_t RemapSourceAlphaFactor(uint8_t factor) {
 	switch (static_cast<Prospero::BlendFactor>(factor)) {
@@ -130,6 +173,41 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 	auto message = fmt::format(format, std::forward<Args>(args)...);
 	message += '\n';
 	Log::WriteToConsoleAndLog(message);
+}
+
+// KYTY_ASYNC_PIPELINE: a draw that misses the cache queues its pipeline for the prefetch workers
+// and skips the frame, so the render thread never creates a pipeline inline. Reads the environment
+// once; off unless set to a nonzero value.
+bool AsyncPipelineEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_ASYNC_PIPELINE");
+		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+			return false;
+		}
+		PipelineCacheLog("PSO async: pipeline creation moved off the render thread "
+		                 "(KYTY_ASYNC_PIPELINE={})",
+		                 value);
+		return true;
+	}();
+	return enabled;
+}
+
+// KYTY_ASYNC_PIPELINE_WAIT_MS: how long such a draw waits for its pipeline before skipping the
+// frame, clamped to 0..10000 ms. Zero skips immediately.
+std::chrono::milliseconds AsyncPipelineWait() {
+	static const auto resolved = [] {
+		long long   milliseconds = 0;
+		const char* value        = std::getenv("KYTY_ASYNC_PIPELINE_WAIT_MS");
+		if (value != nullptr && value[0] != '\0') {
+			char* end = nullptr;
+			const auto parsed = std::strtoll(value, &end, 10);
+			if (end != value && *end == '\0') {
+				milliseconds = std::clamp<long long>(parsed, 0, 10000);
+			}
+		}
+		return std::chrono::milliseconds {milliseconds};
+	}();
+	return resolved;
 }
 
 bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) {
@@ -434,9 +512,15 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
 	WarmUp(shader_store);
+	// Warm-up creations are not counted; the first [PIPE] line covers the interval after it.
+	m_stats.reported_at = std::chrono::steady_clock::now();
+	m_stats_thread = std::jthread([this](std::stop_token stop) { PipeStatsLoop(stop); });
 }
 
 PipelineCache::~PipelineCache() {
+	// The [PIPE] logger reads the pipeline maps and the prefetch counters, so it stops first.
+	m_stats_thread.request_stop();
+	m_stats_thread.join();
 	// The workers use the modules and the driver cache, so they stop before those go away.
 	m_prefetch.Stop();
 	Save();
@@ -540,9 +624,9 @@ void PipelineCache::CheckpointDriverCache() {
 	if (m_driver_cache == nullptr) {
 		return;
 	}
-	m_driver_cache_dirty = true;
+	m_driver_cache_dirty.store(true, std::memory_order_relaxed);
 	if (const auto now = std::chrono::steady_clock::now(); now >= m_next_driver_cache_save) {
-		m_driver_cache_dirty     = false;
+		m_driver_cache_dirty.store(false, std::memory_order_relaxed);
 		m_next_driver_cache_save = now + ConfiguredDriverCacheSaveInterval();
 		// The cache object is internally synchronized, so pipelines may be created meanwhile.
 		m_store.Post([this] { WriteDriverCache(); });
@@ -551,8 +635,7 @@ void PipelineCache::CheckpointDriverCache() {
 
 void PipelineCache::Save() {
 	m_store.Finish();
-	if (m_driver_cache_dirty) {
-		m_driver_cache_dirty = false;
+	if (m_driver_cache_dirty.exchange(false, std::memory_order_relaxed)) {
 		WriteDriverCache();
 	}
 }
@@ -1410,13 +1493,14 @@ GraphicsPipelineKey BuildGraphicsPipelineKey(const GraphicContext& graphics, con
 	return key;
 }
 
-PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
+PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
                                                             const DrawRenderState& state,
                                                             const DrawTargets&     targets) {
 	const auto  vertex_info   = state.VertexStages();
 	const auto& ps_input_info = state.ps_input_info;
 	const auto& vs_input_info = vertex_info.front();
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Gfx)", profiler::colors::DeepOrangeA200);
+	AddPipeCounter(PipeCounter::GraphicsCalls);
 
 	const bool                         ps_active = state.ps_active;
 	std::array<const ShaderModule*, 4> stages {};
@@ -1435,14 +1519,52 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	const auto key = BuildGraphicsPipelineKey(m_graphics, command.GetRegisters(),
 	                                          command.GetUserConfig(), state, targets);
 
+	// KYTY_ASYNC_PIPELINE: the worker publishes under m_pipeline_mutex, so a key that is only
+	// being created is absent from the map instead of holding a placeholder.
+	if (AsyncPipelineEnabled() && m_driver_cache != nullptr) {
+		const auto lookup = [this, &key]() -> Pipeline* {
+			std::scoped_lock lock(m_pipeline_mutex);
+			const auto       found = m_graphics_pipelines.find(key);
+			return found == m_graphics_pipelines.end() ? nullptr : &found->second;
+		};
+		if (auto* cached = lookup(); cached != nullptr) {
+			AddPipeCounter(PipeCounter::GraphicsHits);
+			return cached;
+		}
+		const auto status = m_prefetch.EnqueueGraphicsImmediate(key, state);
+		if (status == PrefetchQueue::RequestStatus::Queued) {
+			// One insert per unique miss, like the placeholder of the inline path.
+			AddPipeCounter(PipeCounter::GraphicsInserts);
+		}
+		const auto wait = AsyncPipelineWait();
+		if (status != PrefetchQueue::RequestStatus::Unavailable &&
+		    wait > std::chrono::milliseconds::zero()) {
+			m_prefetch.WaitGraphics(GraphicsPipelineKeyHash {}(key), wait);
+		}
+		if (auto* cached = lookup(); cached != nullptr) {
+			AddPipeCounter(PipeCounter::GraphicsHits);
+			return cached;
+		}
+		return nullptr;
+	}
+	if (AsyncPipelineEnabled()) {
+		static std::atomic_bool warned = false;
+		if (!warned.exchange(true, std::memory_order_relaxed)) {
+			PipelineCacheLog("PSO async: no Vulkan pipeline cache; creating pipelines on the "
+			                 "render thread");
+		}
+	}
+
 	// Short lock: the prefetch queue publishes under the same mutex, and compilation stays out.
 	Pipeline* slot = nullptr;
 	{
 		std::scoped_lock lock(m_pipeline_mutex);
 		auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 		if (!inserted) {
-			return iter->second;
+			AddPipeCounter(PipeCounter::GraphicsHits);
+			return &iter->second;
 		}
+		AddPipeCounter(PipeCounter::GraphicsInserts);
 		slot = &iter->second;
 	}
 	auto& pipeline = *slot;
@@ -1455,19 +1577,23 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	}
 
 	{
+		const DrawStats::ScopedTimer create_timer(DrawStats::Phase::Create);
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
 		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
 	}
+	AddPipeCounter(PipeCounter::GraphicsCreates);
+	RecordGraphicsCreation(key, false);
 	StorePipeline(key);
 	CheckpointDriverCache();
 
-	return pipeline;
+	return &pipeline;
 }
 
 PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
+	AddPipeCounter(PipeCounter::ComputeCalls);
 
 	const auto& module = *input_info.stage.module;
 
@@ -1477,8 +1603,10 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		std::scoped_lock lock(m_pipeline_mutex);
 		auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
 		if (!inserted) {
+			AddPipeCounter(PipeCounter::ComputeHits);
 			return iter->second;
 		}
+		AddPipeCounter(PipeCounter::ComputeInserts);
 		slot = &iter->second;
 	}
 	auto& pipeline = *slot;
@@ -1493,9 +1621,188 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
 		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
 	}
+	AddPipeCounter(PipeCounter::ComputeCreates);
+	RecordComputeCreation(module.id, false);
 	CheckpointDriverCache();
 
 	return pipeline;
+}
+
+void PipelineCache::RecordGraphicsCreation(const GraphicsPipelineKey& key, bool prefetch) {
+	const auto hash           = GraphicsPipelineKeyHash {}(key);
+	uint32_t   count          = 0;
+	bool       first_prefetch = false;
+	bool       log            = false;
+	{
+		std::scoped_lock lock(m_stats.mutex);
+		auto&            creation = m_stats.graphics_creations[hash];
+		if (creation.count == 0) {
+			creation.stage_ids      = key.stage_ids;
+			creation.first_prefetch = prefetch;
+		}
+		count          = ++creation.count;
+		first_prefetch = creation.first_prefetch;
+		if (count > 1) {
+			AddPipeCounter(PipeCounter::GraphicsDuplicates);
+			if (m_stats.duplicate_logs < MaxDuplicateLogs) {
+				m_stats.duplicate_logs++;
+				log = true;
+			}
+		}
+	}
+	if (log) {
+		// A key created by both the render path and a prefetch worker is the case this names.
+		PipelineCacheLog("[PIPE] duplicate graphics creation 0x{:016x} count={} this={} first={} "
+		                 "stages={} rendering={} static={}",
+		                 hash, count, prefetch ? "prefetch" : "render",
+		                 first_prefetch ? "prefetch" : "render", StageSummary(key.stage_ids),
+		                 RenderingSummary(key.rendering), StaticParamsSummary(key.static_params));
+	}
+}
+
+void PipelineCache::RecordComputeCreation(uint64_t module_id, bool prefetch) {
+	uint32_t count = 0;
+	bool     log   = false;
+	{
+		std::scoped_lock lock(m_stats.mutex);
+		count = ++m_stats.compute_creations[module_id];
+		if (count > 1) {
+			AddPipeCounter(PipeCounter::ComputeDuplicates);
+			if (m_stats.duplicate_logs < MaxDuplicateLogs) {
+				m_stats.duplicate_logs++;
+				log = true;
+			}
+		}
+	}
+	if (log) {
+		PipelineCacheLog("[PIPE] duplicate compute creation module=0x{:016x} count={} this={}",
+		                 module_id, count, prefetch ? "prefetch" : "render");
+	}
+}
+
+void PipelineCache::LogPipeStats() {
+	const auto now = std::chrono::steady_clock::now();
+	const auto dt  = std::chrono::duration<double>(now - m_stats.reported_at).count();
+	m_stats.reported_at = now;
+	if (dt <= 0.0) {
+		return;
+	}
+	const auto take = [this](PipeCounter counter) {
+		const auto index        = static_cast<size_t>(counter);
+		const auto value        = m_stats.counters[index].load(std::memory_order_relaxed);
+		const auto delta        = value - m_stats.reported[index];
+		m_stats.reported[index] = value;
+		return delta;
+	};
+	const auto delta = [](uint64_t value, uint64_t& previous) {
+		const auto result = value - previous;
+		previous          = value;
+		return result;
+	};
+	const auto rate = [dt](uint64_t count) { return static_cast<double>(count) / dt; };
+
+	const auto gfx_calls   = take(PipeCounter::GraphicsCalls);
+	const auto gfx_hits    = take(PipeCounter::GraphicsHits);
+	const auto gfx_inserts = take(PipeCounter::GraphicsInserts);
+	const auto gfx_creates = take(PipeCounter::GraphicsCreates);
+	const auto cs_calls    = take(PipeCounter::ComputeCalls);
+	const auto cs_hits     = take(PipeCounter::ComputeHits);
+	const auto cs_inserts  = take(PipeCounter::ComputeInserts);
+	const auto cs_creates  = take(PipeCounter::ComputeCreates);
+
+	size_t graphics_size = 0;
+	size_t compute_size  = 0;
+	{
+		std::scoped_lock lock(m_pipeline_mutex);
+		graphics_size = m_graphics_pipelines.size();
+		compute_size  = m_compute_pipelines.size();
+	}
+
+	const auto prefetch              = GetPrefetchCounters();
+	const auto prefetch_enqueued     = delta(prefetch.enqueued, m_stats.prefetch_enqueued);
+	const auto prefetch_deduped      = delta(prefetch.deduped, m_stats.prefetch_deduped);
+	const auto prefetch_compiled_gfx = delta(prefetch.compiled_gfx, m_stats.prefetch_compiled_gfx);
+	const auto prefetch_compiled_cs  = delta(prefetch.compiled_cs, m_stats.prefetch_compiled_cs);
+	const auto prefetch_failed       = delta(prefetch.failed, m_stats.prefetch_failed);
+	const auto immediate_enqueued    = delta(prefetch.immediate_enqueued, m_stats.immediate_enqueued);
+	const auto immediate_deduped     = delta(prefetch.immediate_deduped, m_stats.immediate_deduped);
+	const auto immediate_dropped     = delta(prefetch.immediate_dropped, m_stats.immediate_dropped);
+
+	// The most created keys so far, with the stages that tell variants of one draw apart.
+	struct TopCreation {
+		uint64_t                hash      = 0;
+		uint32_t                count     = 0;
+		std::array<uint64_t, 4> stage_ids {};
+	};
+	std::array<TopCreation, 3> top {};
+	size_t                     top_size       = 0;
+	uint32_t                   duplicate_keys = 0;
+	{
+		std::scoped_lock lock(m_stats.mutex);
+		for (const auto& [hash, creation]: m_stats.graphics_creations) {
+			if (creation.count > 1) {
+				duplicate_keys++;
+			}
+			size_t position = 0;
+			while (position < top_size && top[position].count >= creation.count) {
+				position++;
+			}
+			if (position >= top.size()) {
+				continue;
+			}
+			const auto last = std::min(top_size, top.size() - 1);
+			for (size_t i = last; i > position; i--) {
+				top[i] = top[i - 1];
+			}
+			top[position] = {hash, creation.count, creation.stage_ids};
+			top_size      = std::min(top_size + 1, top.size());
+		}
+	}
+	std::string top_text;
+	for (size_t i = 0; i < top_size; i++) {
+		top_text += fmt::format("{}0x{:016x}x{}[{}]", i == 0 ? "" : " ", top[i].hash, top[i].count,
+		                        StageSummary(top[i].stage_ids));
+	}
+	if (top_text.empty()) {
+		top_text = "none";
+	}
+
+	const auto duplicate_graphics =
+	    m_stats.counters[static_cast<size_t>(PipeCounter::GraphicsDuplicates)].load(
+	        std::memory_order_relaxed);
+	const auto duplicate_compute =
+	    m_stats.counters[static_cast<size_t>(PipeCounter::ComputeDuplicates)].load(
+	        std::memory_order_relaxed);
+
+	const auto line = fmt::format(
+	    "[PIPE] dt={:.2f}s gfx calls={} ({:.1f}/s) hits={} ({:.1f}/s) inserts={} ({:.1f}/s) "
+	    "creates={} ({:.1f}/s) cs calls={} ({:.1f}/s) hits={} ({:.1f}/s) inserts={} "
+	    "({:.1f}/s) creates={} ({:.1f}/s) | dup_total gfx={} keys={} cs={} | map gfx={} cs={} | "
+	    "prefetch queue={} enq={} dedup={} compiled_gfx={} compiled_cs={} failed={} | async "
+	    "enq={} dedup={} drop={} | top3_total {}",
+	    dt, gfx_calls, rate(gfx_calls), gfx_hits, rate(gfx_hits), gfx_inserts, rate(gfx_inserts),
+	    gfx_creates, rate(gfx_creates), cs_calls, rate(cs_calls), cs_hits, rate(cs_hits),
+	    cs_inserts, rate(cs_inserts), cs_creates, rate(cs_creates), duplicate_graphics,
+	    duplicate_keys, duplicate_compute, graphics_size, compute_size, prefetch.queue,
+	    prefetch_enqueued, prefetch_deduped, prefetch_compiled_gfx, prefetch_compiled_cs,
+	    prefetch_failed, immediate_enqueued, immediate_deduped, immediate_dropped, top_text);
+	LOGF("%s\n", line.c_str());
+}
+
+void PipelineCache::PipeStatsLoop(std::stop_token stop) {
+	std::mutex                  mutex;
+	std::condition_variable_any ready;
+	std::unique_lock            lock(mutex);
+	while (!stop.stop_requested()) {
+		// The predicate never turns true: the wait returns on the interval or on stop.
+		ready.wait_for(lock, stop, PipeStatusInterval, [] { return false; });
+		if (stop.stop_requested()) {
+			break;
+		}
+		lock.unlock();
+		LogPipeStats();
+		lock.lock();
+	}
 }
 
 size_t PipelineCache::PrefetchQueue::WorkerLimit() {
@@ -1523,12 +1830,16 @@ void PipelineCache::PrefetchQueue::StartWorkerLocked() {
 }
 
 bool PipelineCache::PrefetchQueue::QueueLocked(
-    Job&& job, std::vector<std::unique_ptr<Worker>>& retired) {
-	if (m_jobs.size() >= MaxJobs) {
+    Job&& job, bool immediate, std::vector<std::unique_ptr<Worker>>& retired) {
+	if (QueuedLocked() >= MaxJobs) {
 		return false;
 	}
-	m_jobs.push(std::move(job));
-	m_queue_peak = std::max<uint64_t>(m_queue_peak, m_jobs.size());
+	if (immediate) {
+		m_immediate_jobs.push_back(std::move(job));
+	} else {
+		m_jobs.push_back(std::move(job));
+	}
+	m_queue_peak = std::max<uint64_t>(m_queue_peak, QueuedLocked());
 	// Workers that already timed out are joined outside the lock.
 	for (auto iter = m_workers.begin(); iter != m_workers.end();) {
 		if (!(*iter)->finished) {
@@ -1540,7 +1851,7 @@ bool PipelineCache::PrefetchQueue::QueueLocked(
 	}
 	// More queued jobs than workers: start one per extra job, up to the host limit.
 	const auto limit = WorkerLimit();
-	while (m_jobs.size() > m_workers.size() && m_workers.size() < limit) {
+	while (QueuedLocked() > m_workers.size() && m_workers.size() < limit) {
 		StartWorkerLocked();
 	}
 	m_workers_peak = std::max<uint64_t>(m_workers_peak, m_workers.size());
@@ -1571,7 +1882,7 @@ void PipelineCache::PrefetchQueue::EnqueueCompute(const ShaderModule& module) {
 			m_deduped.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
-		if (QueueLocked(Job {ComputeJob {.module = module}}, retired)) {
+		if (QueueLocked(Job {ComputeJob {.module = module}}, false, retired)) {
 			m_enqueued.fetch_add(1, std::memory_order_relaxed);
 		} else {
 			// A later lookahead may still find room once the workers drain the queue.
@@ -1598,33 +1909,61 @@ void PipelineCache::PrefetchQueue::EnqueueCompute(const ShaderModule& module) {
 
 void PipelineCache::PrefetchQueue::EnqueueGraphics(const GraphicsPipelineKey& key,
                                                    const DrawRenderState&      state) {
-	m_attempts.fetch_add(1, std::memory_order_relaxed);
+	(void)EnqueueGraphicsJob(key, state, false);
+	LogStatus();
+}
+
+PipelineCache::PrefetchQueue::RequestStatus
+PipelineCache::PrefetchQueue::EnqueueGraphicsImmediate(const GraphicsPipelineKey& key,
+                                                       const DrawRenderState&      state) {
+	const auto status = EnqueueGraphicsJob(key, state, true);
+	LogStatus();
+	return status;
+}
+
+PipelineCache::PrefetchQueue::RequestStatus
+PipelineCache::PrefetchQueue::EnqueueGraphicsJob(const GraphicsPipelineKey& key,
+                                                 const DrawRenderState&      state,
+                                                 bool                        immediate) {
+	if (!immediate) {
+		m_attempts.fetch_add(1, std::memory_order_relaxed);
+	}
+	const auto counted = [immediate](std::atomic<uint64_t>& lookahead,
+	                                 std::atomic<uint64_t>& async) {
+		(immediate ? async : lookahead).fetch_add(1, std::memory_order_relaxed);
+	};
 	// A build without a driver cache cannot create pipelines.
 	if (m_cache.m_driver_cache == nullptr) {
-		return;
+		return RequestStatus::Unavailable;
 	}
 	{
 		std::scoped_lock lock(m_cache.m_pipeline_mutex);
 		if (m_cache.m_graphics_pipelines.contains(key)) {
-			m_deduped.fetch_add(1, std::memory_order_relaxed);
-			return;
+			counted(m_deduped, m_immediate_deduped);
+			return RequestStatus::Pending;
 		}
 	}
 	const auto hash = GraphicsPipelineKeyHash {}(key);
-	// Repeated lookaheads of the same draw must not copy the stages again.
+	// Repeated requests of the same draw must not copy the stages again.
 	{
 		std::scoped_lock lock(m_mutex);
 		if (m_stopping) {
-			return;
+			return RequestStatus::Unavailable;
 		}
 		if (m_requested_graphics.contains(hash)) {
-			m_deduped.fetch_add(1, std::memory_order_relaxed);
-			return;
+			// A lookahead may have queued this key speculatively; the draw is now waiting for
+			// it, so the job moves ahead of the rest of the speculative queue.
+			if (immediate) {
+				PromoteImmediateLocked(hash);
+			}
+			counted(m_deduped, m_immediate_deduped);
+			return RequestStatus::Pending;
 		}
 	}
-	// The lookahead only queues draws whose stages are all present.
+	// The render path and the lookahead only queue draws whose stages are all present.
 	GraphicsJob job;
 	job.key                  = key;
+	job.hash                 = hash;
 	const auto vertex_stages = state.VertexStages();
 	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
 		job.stages[i]  = *vertex_stages[i].stage.module;
@@ -1636,20 +1975,31 @@ void PipelineCache::PrefetchQueue::EnqueueGraphics(const GraphicsPipelineKey& ke
 	}
 	std::vector<std::unique_ptr<Worker>> retired;
 	bool                                 dropped = false;
+	bool                                 queued  = false;
 	{
 		std::scoped_lock lock(m_mutex);
 		if (m_stopping) {
-			return;
+			return RequestStatus::Unavailable;
 		}
 		if (!m_requested_graphics.insert(hash).second) {
-			m_deduped.fetch_add(1, std::memory_order_relaxed);
-			return;
+			if (immediate) {
+				PromoteImmediateLocked(hash);
+			}
+			counted(m_deduped, m_immediate_deduped);
+			return RequestStatus::Pending;
 		}
-		if (QueueLocked(Job {std::move(job)}, retired)) {
-			m_enqueued.fetch_add(1, std::memory_order_relaxed);
+		if (immediate && AsyncPipelineWait() > std::chrono::milliseconds::zero()) {
+			auto waiter    = std::make_shared<Waiter>();
+			waiter->future = waiter->promise.get_future().share();
+			m_waiters.emplace(hash, std::move(waiter));
+		}
+		if (QueueLocked(Job {std::move(job)}, immediate, retired)) {
+			queued = true;
+			counted(m_enqueued, m_immediate_enqueued);
 		} else {
 			m_requested_graphics.erase(hash);
-			m_dropped.fetch_add(1, std::memory_order_relaxed);
+			m_waiters.erase(hash);
+			counted(m_dropped, m_immediate_dropped);
 			dropped       = !m_full_logged;
 			m_full_logged = true;
 		}
@@ -1661,12 +2011,52 @@ void PipelineCache::PrefetchQueue::EnqueueGraphics(const GraphicsPipelineKey& ke
 	}
 	if (dropped) {
 		PipelineCacheLog(
-		    "PSO prefetch: compile queue is full ({} jobs); dropping graphics pipeline 0x{:016x}",
-		    MaxJobs, hash);
-	} else {
+		    "PSO prefetch: compile queue is full ({} jobs); dropping {} pipeline 0x{:016x}",
+		    MaxJobs, immediate ? "async" : "graphics", hash);
+	} else if (queued) {
 		m_ready.notify_all();
 	}
-	LogStatus();
+	return queued ? RequestStatus::Queued : RequestStatus::Unavailable;
+}
+
+void PipelineCache::PrefetchQueue::PromoteImmediateLocked(std::size_t hash) {
+	for (auto iter = m_jobs.begin(); iter != m_jobs.end(); ++iter) {
+		const auto* graphics = std::get_if<GraphicsJob>(&*iter);
+		if (graphics == nullptr || graphics->hash != hash) {
+			continue;
+		}
+		m_immediate_jobs.push_front(std::move(*iter));
+		m_jobs.erase(iter);
+		return;
+	}
+}
+
+void PipelineCache::PrefetchQueue::CompleteGraphics(std::size_t hash) {
+	std::shared_ptr<Waiter> waiter;
+	{
+		std::scoped_lock lock(m_mutex);
+		const auto      found = m_waiters.find(hash);
+		if (found == m_waiters.end()) {
+			return;
+		}
+		waiter = std::move(found->second);
+		m_waiters.erase(found);
+	}
+	waiter->promise.set_value();
+}
+
+void PipelineCache::PrefetchQueue::WaitGraphics(std::size_t hash,
+                                                std::chrono::milliseconds timeout) {
+	std::shared_future<void> future;
+	{
+		std::scoped_lock lock(m_mutex);
+		const auto      found = m_waiters.find(hash);
+		if (found == m_waiters.end()) {
+			return;
+		}
+		future = found->second->future;
+	}
+	future.wait_for(timeout);
 }
 
 void PipelineCache::PrefetchQueue::WorkerLoop(Worker& worker) {
@@ -1676,14 +2066,21 @@ void PipelineCache::PrefetchQueue::WorkerLoop(Worker& worker) {
 			std::unique_lock lock(m_mutex);
 			// The timeout is only observed under the lock, so a job that arrives meanwhile is
 			// either taken by this worker or reaped by the enqueue that starts another.
-			if (!m_ready.wait_for(lock, IdleTimeout,
-			                      [this] { return m_stopping || !m_jobs.empty(); }) ||
-			    m_stopping || m_jobs.empty()) {
+			if (!m_ready.wait_for(lock, IdleTimeout, [this] {
+				    return m_stopping || !m_immediate_jobs.empty() || !m_jobs.empty();
+			    }) ||
+			    m_stopping || (m_immediate_jobs.empty() && m_jobs.empty())) {
 				worker.finished = true;
 				break;
 			}
-			job = std::move(m_jobs.front());
-			m_jobs.pop();
+			if (!m_immediate_jobs.empty()) {
+				// A draw is waiting for this one; it goes before every speculative job.
+				job = std::move(m_immediate_jobs.front());
+				m_immediate_jobs.pop_front();
+			} else {
+				job = std::move(m_jobs.front());
+				m_jobs.pop_front();
+			}
 		}
 		std::visit([this](const auto& queued) { Compile(queued); }, job);
 	}
@@ -1707,6 +2104,8 @@ void PipelineCache::PrefetchQueue::Compile(const ComputeJob& job) {
 	if (m_compiled_cs.fetch_add(1, std::memory_order_relaxed) < MaxPrefetchLogs) {
 		PipelineCacheLog("PSO prefetch: compute pipeline 0x{:016x} compiled", job.module.id);
 	}
+	m_cache.AddPipeCounter(PipeCounter::ComputeCreates);
+	m_cache.RecordComputeCreation(job.module.id, true);
 	bool published = false;
 	{
 		std::scoped_lock lock(m_cache.m_pipeline_mutex);
@@ -1738,16 +2137,19 @@ void PipelineCache::PrefetchQueue::Compile(const GraphicsJob& job) {
 	                            m_cache.m_driver_cache, true)) {
 		m_cache.DestroyPipeline(pipeline);
 		if (m_failed.fetch_add(1, std::memory_order_relaxed) < MaxPrefetchLogs) {
-			PipelineCacheLog("PSO prefetch: graphics pipeline 0x{:016x} failed",
-			                 GraphicsPipelineKeyHash {}(job.key));
+			PipelineCacheLog("PSO prefetch: graphics pipeline 0x{:016x} failed", job.hash);
 		}
+		// The draw must not wait the full timeout for a pipeline that will not appear.
+		CompleteGraphics(job.hash);
 		LogStatus();
 		return;
 	}
 	if (m_compiled_gfx.fetch_add(1, std::memory_order_relaxed) < MaxPrefetchLogs) {
-		PipelineCacheLog("PSO prefetch: graphics pipeline 0x{:016x} compiled",
-		                 GraphicsPipelineKeyHash {}(job.key));
+		PipelineCacheLog("PSO prefetch: graphics pipeline 0x{:016x} compiled", job.hash);
 	}
+	// Counted even when the render path wins the race and this pipeline is destroyed.
+	m_cache.AddPipeCounter(PipeCounter::GraphicsCreates);
+	m_cache.RecordGraphicsCreation(job.key, true);
 	bool published = false;
 	{
 		std::scoped_lock lock(m_cache.m_pipeline_mutex);
@@ -1756,10 +2158,14 @@ void PipelineCache::PrefetchQueue::Compile(const GraphicsJob& job) {
 			published = true;
 		}
 	}
-	if (!published) {
+	if (published) {
+		// The driver cache holds the pipeline from now on; the exit save must write it.
+		m_cache.MarkDriverCacheDirty();
+	} else {
 		// The render path created the pipeline while the job compiled.
 		m_cache.DestroyPipeline(pipeline);
 	}
+	CompleteGraphics(job.hash);
 	LogStatus();
 }
 
@@ -1779,7 +2185,7 @@ void PipelineCache::PrefetchQueue::LogStatus() {
 		for (const auto& worker: m_workers) {
 			workers += worker->finished ? 0u : 1u;
 		}
-		queue        = m_jobs.size();
+		queue        = QueuedLocked();
 		queue_peak   = m_queue_peak;
 		workers_peak = m_workers_peak;
 		requested    = m_requested_compute.size() + m_requested_graphics.size();
@@ -1795,13 +2201,19 @@ void PipelineCache::PrefetchQueue::LogStatus() {
 
 PipelineCache::PrefetchCounters PipelineCache::PrefetchQueue::GetCounters() {
 	PrefetchCounters counters;
-	counters.attempts = m_attempts.load(std::memory_order_relaxed);
-	counters.enqueued = m_enqueued.load(std::memory_order_relaxed);
-	counters.deduped  = m_deduped.load(std::memory_order_relaxed);
-	counters.dropped  = m_dropped.load(std::memory_order_relaxed);
+	counters.attempts     = m_attempts.load(std::memory_order_relaxed);
+	counters.enqueued     = m_enqueued.load(std::memory_order_relaxed);
+	counters.deduped      = m_deduped.load(std::memory_order_relaxed);
+	counters.dropped      = m_dropped.load(std::memory_order_relaxed);
+	counters.compiled_gfx = m_compiled_gfx.load(std::memory_order_relaxed);
+	counters.compiled_cs  = m_compiled_cs.load(std::memory_order_relaxed);
+	counters.failed       = m_failed.load(std::memory_order_relaxed);
+	counters.immediate_enqueued = m_immediate_enqueued.load(std::memory_order_relaxed);
+	counters.immediate_deduped  = m_immediate_deduped.load(std::memory_order_relaxed);
+	counters.immediate_dropped  = m_immediate_dropped.load(std::memory_order_relaxed);
 	{
 		std::scoped_lock lock(m_mutex);
-		counters.queue        = m_jobs.size();
+		counters.queue        = QueuedLocked();
 		counters.queue_peak   = m_queue_peak;
 		counters.workers_peak = m_workers_peak;
 		for (const auto& worker: m_workers) {
@@ -1819,10 +2231,12 @@ PipelineCache::PrefetchCounters PipelineCache::GetPrefetchCounters() {
 
 void PipelineCache::PrefetchQueue::Stop() {
 	std::vector<std::unique_ptr<Worker>> workers;
-	std::queue<Job>                      jobs;
+	std::deque<Job>                      immediate_jobs;
+	std::deque<Job>                      jobs;
 	{
 		std::scoped_lock lock(m_mutex);
 		m_stopping = true;
+		m_immediate_jobs.swap(immediate_jobs);
 		m_jobs.swap(jobs);
 		workers.swap(m_workers);
 	}

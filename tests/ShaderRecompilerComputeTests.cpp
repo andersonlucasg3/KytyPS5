@@ -21395,7 +21395,9 @@ public:
       DrawRenderState state{.topology = topology, .ps_active = true,
                             .vertex_info = {vertex}, .ps_input_info = pixel};
       const DrawTargets targets{.depth = depth, .colors = {color}, .color_count = 1};
-      return context.GetPipelineCache().GetGraphicsPipeline(scheduler.Current(), state, targets);
+      auto *created =
+          context.GetPipelineCache().GetGraphicsPipeline(scheduler.Current(), state, targets);
+      return *created;
     };
     auto &filled = pipeline(true, 2, 2);
     const auto draw = [&](const PipelineCache::Pipeline &selected,
@@ -51191,7 +51193,7 @@ void CheckVertexFormatModules(VulkanHarness &vulkan) {
     input.resources[0].fields[3] = DstSel(4, 5, 6, 7) | BufferFormat(format) << 12u;
     input.resources_dst[0] = {.registers_num = 4, .attr_id = 0};
     const auto *module = PipelineCacheTestAccess::GetProgram(cache, params, input);
-    return std::pair{module, cache.GetGraphicsPipeline(scheduler.Current(), state, {}).pipeline};
+    return std::pair{module, cache.GetGraphicsPipeline(scheduler.Current(), state, {})->pipeline};
   };
   const auto uint8 = draw(F::k8_8_8_8UInt);
   const auto uint16 = draw(F::k16_16_16_16UInt);

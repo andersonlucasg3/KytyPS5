@@ -18,7 +18,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -214,12 +216,20 @@ public:
 		uint64_t enqueued      = 0;
 		uint64_t deduped       = 0;
 		uint64_t dropped       = 0;
+		// Pipelines a worker finished; failed counts the driver refusals among them.
+		uint64_t compiled_gfx  = 0;
+		uint64_t compiled_cs   = 0;
+		uint64_t failed        = 0;
 		// Lookahead lookups that found no cached program and skipped the event.
 		uint64_t shader_misses = 0;
-		uint64_t queue         = 0;
-		uint64_t queue_peak    = 0;
-		uint64_t workers       = 0;
-		uint64_t workers_peak  = 0;
+		// Render-thread misses queued by KYTY_ASYNC_PIPELINE.
+		uint64_t immediate_enqueued = 0;
+		uint64_t immediate_deduped  = 0;
+		uint64_t immediate_dropped  = 0;
+		uint64_t queue              = 0;
+		uint64_t queue_peak         = 0;
+		uint64_t workers            = 0;
+		uint64_t workers_peak       = 0;
 	};
 	[[nodiscard]] PrefetchCounters GetPrefetchCounters();
 
@@ -232,9 +242,14 @@ public:
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
 
-	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
-	                              const DrawTargets& targets);
+	// Compute pipelines stay on the inline path: skipping a dispatch drops guest-visible work,
+	// and the measured stall is a draw's pipeline creation.
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
+	// The pipeline of a draw. With KYTY_ASYNC_PIPELINE the creation runs on a prefetch worker:
+	// a miss queues the job and returns null, and the draw is skipped until a later frame finds
+	// the published pipeline. Null is only possible with that variable on.
+	Pipeline* GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
+	                              const DrawTargets& targets);
 
 	// Pipeline lookahead: derives the key of a future draw or dispatch from a simulated state,
 	// compiling its programs but never creating a pipeline. Null when the real draw would skip
@@ -286,6 +301,52 @@ private:
 
 	using ModuleMap = std::unordered_map<uint64_t, const ShaderModule*>;
 
+	// [PIPE] instrumentation: what the render path asks the cache for and what it creates. The
+	// hot path only adds to relaxed atomics; the per-key creation maps are guarded by
+	// PipeStats::mutex and written once per creation, so no cache decision depends on them.
+	enum class PipeCounter : size_t {
+		GraphicsCalls,
+		GraphicsHits,
+		GraphicsInserts,
+		GraphicsCreates,
+		GraphicsDuplicates,
+		ComputeCalls,
+		ComputeHits,
+		ComputeInserts,
+		ComputeCreates,
+		ComputeDuplicates,
+		Count
+	};
+
+	struct PipeCreation {
+		uint32_t                count = 0;
+		// The path of the first creation; a later one from the other path is a duplicate.
+		bool                    first_prefetch = false;
+		std::array<uint64_t, 4> stage_ids {};
+	};
+
+	struct PipeStats {
+		static constexpr size_t CounterCount = static_cast<size_t>(PipeCounter::Count);
+
+		std::atomic<uint64_t> counters[CounterCount] {};
+		// Creations per graphics key hash and per compute module id. Only creations lock it.
+		std::mutex                                 mutex;
+		std::unordered_map<uint64_t, PipeCreation> graphics_creations;
+		std::unordered_map<uint64_t, uint32_t>     compute_creations;
+		uint32_t                                   duplicate_logs = 0;
+		// The [PIPE] line's deltas; only its thread reads and writes them.
+		uint64_t                              reported[CounterCount] {};
+		std::chrono::steady_clock::time_point reported_at = std::chrono::steady_clock::now();
+		uint64_t                              prefetch_enqueued     = 0;
+		uint64_t                              prefetch_deduped      = 0;
+		uint64_t                              prefetch_compiled_gfx = 0;
+		uint64_t                              prefetch_compiled_cs  = 0;
+		uint64_t                              prefetch_failed       = 0;
+		uint64_t                              immediate_enqueued   = 0;
+		uint64_t                              immediate_deduped    = 0;
+		uint64_t                              immediate_dropped    = 0;
+	};
+
 	// Compiles the pipelines of future draws and dispatches away from the render thread. A job
 	// copies the modules, whose objects stay alive until this cache is destroyed.
 	class PrefetchQueue {
@@ -297,6 +358,17 @@ private:
 		void EnqueueCompute(const ShaderModule& module);
 		// Queues the graphics pipeline of `key` with copies of its stages, once per key.
 		void EnqueueGraphics(const GraphicsPipelineKey& key, const DrawRenderState& state);
+		// The queue's answer to a draw that missed the cache.
+		enum class RequestStatus {
+			Queued,     // first request; a worker will publish the pipeline
+			Pending,    // already requested, or moved ahead of the lookahead queue
+			Unavailable // not requested: the queue is full, stopping or has no driver cache
+		};
+		// Queues the pipeline a draw is waiting for, ahead of speculative jobs.
+		[[nodiscard]] RequestStatus EnqueueGraphicsImmediate(const GraphicsPipelineKey& key,
+		                                                     const DrawRenderState&      state);
+		// Waits until the job queued for `hash` finishes, at most `timeout`.
+		void WaitGraphics(std::size_t hash, std::chrono::milliseconds timeout);
 		// Snapshot of the counters the lookahead's diagnostics read.
 		[[nodiscard]] PrefetchCounters GetCounters();
 		// Drops the queued jobs, wakes the workers and joins them.
@@ -318,6 +390,8 @@ private:
 			GraphicsPipelineKey         key;
 			std::array<ShaderModule, 4> stages;
 			std::array<bool, 4>         present {};
+			// GraphicsPipelineKeyHash; identifies the job in the dedup set and the ready list.
+			std::size_t hash = 0;
 		};
 
 		using Job = std::variant<ComputeJob, GraphicsJob>;
@@ -328,11 +402,30 @@ private:
 			bool finished = false;
 		};
 
+		// Wakes the draw that waits for a queued job, whether it published or failed.
+		struct Waiter {
+			std::promise<void>       promise;
+			std::shared_future<void> future;
+		};
+
 		[[nodiscard]] static size_t WorkerLimit();
 		// Requires m_mutex.
 		void StartWorkerLocked();
 		// Requires m_mutex. False when the queue is full.
-		bool QueueLocked(Job&& job, std::vector<std::unique_ptr<Worker>>& retired);
+		bool QueueLocked(Job&& job, bool immediate,
+		                 std::vector<std::unique_ptr<Worker>>& retired);
+		// Requires m_mutex. Number of jobs waiting in both queues.
+		[[nodiscard]] size_t QueuedLocked() const {
+			return m_immediate_jobs.size() + m_jobs.size();
+		}
+		// Requires m_mutex. Moves the speculative job of `hash` to the immediate queue.
+		void PromoteImmediateLocked(std::size_t hash);
+		// Wakes and forgets the waiter of `hash`, if the draw is still waiting.
+		void CompleteGraphics(std::size_t hash);
+		// Shared by the lookahead and the render path; `immediate` selects the queue.
+		[[nodiscard]] RequestStatus EnqueueGraphicsJob(const GraphicsPipelineKey& key,
+		                                               const DrawRenderState&      state,
+		                                               bool                        immediate);
 		void WorkerLoop(Worker& worker);
 		void Compile(const ComputeJob& job);
 		void Compile(const GraphicsJob& job);
@@ -342,15 +435,22 @@ private:
 		PipelineCache&                        m_cache;
 		std::mutex                            m_mutex;
 		std::condition_variable               m_ready;
-		std::queue<Job>                       m_jobs;
+		// A worker takes an immediate job before any speculative one.
+		std::deque<Job>                       m_immediate_jobs;
+		std::deque<Job>                       m_jobs;
 		// Every request queued once; a pipeline that fails to compile is not retried.
 		std::unordered_set<uint64_t>          m_requested_compute;
 		std::unordered_set<std::size_t>       m_requested_graphics;
+		// Draws waiting for an immediate job; guarded by m_mutex.
+		std::unordered_map<std::size_t, std::shared_ptr<Waiter>> m_waiters;
 		std::vector<std::unique_ptr<Worker>>  m_workers;
 		std::atomic<uint64_t>                 m_attempts {0};
 		std::atomic<uint64_t>                 m_enqueued {0};
 		std::atomic<uint64_t>                 m_deduped {0};
 		std::atomic<uint64_t>                 m_dropped {0};
+		std::atomic<uint64_t>                 m_immediate_enqueued {0};
+		std::atomic<uint64_t>                 m_immediate_deduped {0};
+		std::atomic<uint64_t>                 m_immediate_dropped {0};
 		// High-water marks; guarded by m_mutex.
 		uint64_t                              m_queue_peak   = 0;
 		uint64_t                              m_workers_peak = 0;
@@ -373,7 +473,8 @@ private:
 	vk::PipelineCache             m_driver_cache = nullptr;
 	std::filesystem::path         m_driver_cache_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
-	bool                          m_driver_cache_dirty = false;
+	// Written by prefetch workers too; the exit save must see their creations.
+	std::atomic<bool>             m_driver_cache_dirty {false};
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
@@ -384,6 +485,21 @@ private:
 	ShaderStoreWriter m_store;
 	// Declared last, so its workers stop before the pipelines and modules they use go away.
 	PrefetchQueue m_prefetch;
+
+	PipeStats m_stats;
+	// Declared last, so the [PIPE] logger stops before the counters it reads go away.
+	std::jthread m_stats_thread;
+
+	void AddPipeCounter(PipeCounter counter, uint64_t value = 1) noexcept {
+		m_stats.counters[static_cast<size_t>(counter)].fetch_add(value,
+		                                                        std::memory_order_relaxed);
+	}
+	// Counts one created pipeline for the key hash and logs the ones that are not the first.
+	void RecordGraphicsCreation(const GraphicsPipelineKey& key, bool prefetch);
+	void RecordComputeCreation(uint64_t module_id, bool prefetch);
+	// Writes the [PIPE] line for the interval since the previous one.
+	void LogPipeStats();
+	void PipeStatsLoop(std::stop_token stop);
 
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
@@ -397,6 +513,10 @@ private:
 	void DestroyPipeline(Pipeline& pipeline);
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();
+	// The workers' half of CheckpointDriverCache: no interval, the exit save writes it.
+	void MarkDriverCacheDirty() noexcept {
+		m_driver_cache_dirty.store(true, std::memory_order_relaxed);
+	}
 	void WriteDriverCache() const;
 
 	// pipelineSerialization.cpp

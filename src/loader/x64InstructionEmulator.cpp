@@ -742,19 +742,87 @@ static bool TryEmulateCpuExtensions(Context& context) {
 	return true;
 }
 
+// MONITORX/MWAITX are AMD-only, so a guest futex-style poll of a word traps on every iteration.
+// MONITORX only records the watched guest address for its thread; MWAITX then sleeps on it instead
+// of spinning the core.
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+
+constexpr uint64_t kMwaitxSize      = sizeof(uint32_t);
+constexpr DWORD    kMwaitxTimeoutMs = 1;
+
+// WaitOnAddress is a Win8+ KernelBase export; resolving it at runtime keeps the previous yield
+// fallback on a host that lacks it and adds no import-library dependency.
+using WaitOnAddressFunc = BOOL(WINAPI*)(volatile void*, void*, size_t, DWORD);
+
+static WaitOnAddressFunc GetWaitOnAddress() {
+	static auto* wait_on_address = reinterpret_cast<WaitOnAddressFunc>(
+	    GetProcAddress(GetModuleHandleA("kernelbase.dll"), "WaitOnAddress"));
+	return wait_on_address;
+}
+
+// Each guest thread runs on its own host thread, so the monitor never crosses threads. Zero means
+// nothing is monitored.
+static thread_local uint64_t g_monitored_address = 0;
+
+// A fault inside the exception handler would terminate the process before it reports the guest
+// context, so probe the mapping instead of trusting the guest address.
+[[nodiscard]] static bool IsGuestReadable(uint64_t address, uint64_t size) {
+	constexpr DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+	                            PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+	if (address == 0 || UINT64_MAX - address < size) {
+		return false;
+	}
+	MEMORY_BASIC_INFORMATION info {};
+	if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == 0 ||
+	    info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) != 0 ||
+	    (info.Protect & kReadable) == 0) {
+		return false;
+	}
+	const auto region_end = reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize;
+	return address + size <= region_end;
+}
+
+static void MonitorxWatch(uint64_t address) {
+	g_monitored_address = IsGuestReadable(address, kMwaitxSize) ? address : 0;
+}
+
+// WaitOnAddress needs no Kyty lock and this thread owns nothing else here. A guest store alone does
+// not wake a WaitOnAddress waiter, so only the timeout ends the wait; Windows may round that short
+// timeout up to the system timer tick (~15.6 ms) while the process keeps the default resolution.
+static void MwaitxWait() {
+	const auto address         = g_monitored_address;
+	const auto wait_on_address = GetWaitOnAddress();
+	if (wait_on_address == nullptr || address == 0 || (address & (kMwaitxSize - 1)) != 0 ||
+	    !IsGuestReadable(address, kMwaitxSize)) {
+		SwitchToThread();
+		return;
+	}
+	uint32_t value = 0;
+	std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+	wait_on_address(reinterpret_cast<volatile void*>(address), &value, sizeof(value),
+	                kMwaitxTimeoutMs);
+}
+
+#else
+
+static void MonitorxWatch(uint64_t /*address*/) {}
+
+static void MwaitxWait() {
+	::sched_yield();
+}
+
+#endif
+
 static bool TryEmulateMonitorxMwaitx(Context& context) {
 	const auto* rip = reinterpret_cast<const uint8_t*>(context.Rip());
 	if (rip[0] != 0x0f || rip[1] != 0x01 || (rip[2] != 0xfa && rip[2] != 0xfb)) {
 		return false;
 	}
 
-	// Approximate AMD MONITORX/MWAITX as no-op/yield.
-	if (rip[2] == 0xfb) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		SwitchToThread();
-#else
-		::sched_yield();
-#endif
+	if (rip[2] == 0xfa) {
+		MonitorxWatch(context.Gpr(0));
+	} else {
+		MwaitxWait();
 	}
 	LogFirstTrap(context, rip[2] == 0xfb ? ZYDIS_MNEMONIC_MWAITX : ZYDIS_MNEMONIC_MONITORX);
 	context.Advance(3);

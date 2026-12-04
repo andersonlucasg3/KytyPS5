@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/gpuTrace.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -829,8 +830,12 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state) {
+	const DrawStats::ScopedTimer timer(DrawStats::Phase::Prepare);
 	m_context.GetImageHeap().BeginDraw();
-	m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
+	{
+		const DrawStats::ScopedTimer programs(DrawStats::Phase::Programs);
+		m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
+	}
 	// Vertex programs the host cannot run are not compiled.
 	if (state.vertex_info[0].stage.module == nullptr) {
 		return false;
@@ -1161,6 +1166,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		}
 		return false;
 	};
+	const auto bindings_start = DrawStats::NowNs();
 	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
 		if (has_unsupported_atomic(state.vertex_info[i].stage)) return;
 		PrepareBindings(state.vertex_info[i].stage, bindings.vertex[i]);
@@ -1173,6 +1179,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, m_targets);
+	DrawStats::NotePhase(DrawStats::Phase::Bindings, DrawStats::NowNs() - bindings_start);
+	const auto buffers_start = DrawStats::NowNs();
 	PreparedVertexBuffers vertex_bindings;
 	PreparedIndexBuffer   index_binding;
 	vk::DeviceAddress     mesh_indices = 0;
@@ -1192,10 +1200,31 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		args_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.address, size, false);
 		EXIT_IF((args_buffer.second & 3u) != 0);
 	}
-	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
+	DrawStats::NotePhase(DrawStats::Phase::Buffers, DrawStats::NowNs() - buffers_start);
+	const auto pipeline_start = DrawStats::NowNs();
+	auto* pipeline_ptr =
+	    m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
+	DrawStats::NotePhase(DrawStats::Phase::Pipeline, DrawStats::NowNs() - pipeline_start);
+	if (pipeline_ptr == nullptr) {
+		// KYTY_ASYNC_PIPELINE: the pipeline was queued for a prefetch worker, so this draw is
+		// skipped for the frame; a later frame's lookup finds the published pipeline. Nothing
+		// below has run yet, so skipping here leaves no rendering or occlusion query open.
+		static std::atomic<uint32_t> skipped_draws {0};
+		const auto skipped = skipped_draws.fetch_add(1, std::memory_order_relaxed) + 1u;
+		if (skipped == 1 || skipped % 1000u == 0) {
+			LOGF("graphics: async pipeline not ready; skipping draw (%u skipped, frame %" PRIu64 ")\n",
+			     skipped,
+			     static_cast<uint64_t>(buffer.GetContext().GetGpu().GetFrameNum()));
+		}
+		return;
+	}
+	auto& pipeline = *pipeline_ptr;
+	const auto targets_start = DrawStats::NowNs();
 	vk::ImageAspectFlags feedback_aspects;
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);
+	DrawStats::NotePhase(DrawStats::Phase::Targets, DrawStats::NowNs() - targets_start);
+	const auto record_start = DrawStats::NowNs();
 	vk::DeviceAddress task_params = 0;
 	if (mesh_task) {
 		const MeshTaskParams params {
@@ -1310,6 +1339,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		buffer.EndRendering();
 		ShaderWriteBarrier(vk_buffer, shader_write_stages);
 	}
+	DrawStats::NotePhase(DrawStats::Phase::Record, DrawStats::NowNs() - record_start);
 }
 
 // Vulkan offsets for a prepared draw, or nullopt when its indirect records need the CPU:
@@ -1348,6 +1378,9 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
 
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) {
 	KYTY_PROFILER_FUNCTION();
+
+	const auto draw_start = DrawStats::NowNs();
+	DrawStats::NoteCall();
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
@@ -1431,6 +1464,8 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	                                  args.base_vertex, args.first_instance, args.indirect);
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
+		DrawStats::NoteDraw(DrawStats::NowNs() - draw_start,
+		                    static_cast<uint64_t>(buffer.GetContext().GetGpu().GetFrameNum()));
 	}
 	ResetBindings();
 	return emit.has_value();
@@ -1439,6 +1474,9 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_PROFILER_FUNCTION();
+
+	const auto draw_start = DrawStats::NowNs();
+	DrawStats::NoteCall();
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
@@ -1510,6 +1548,8 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	                                  args.indirect);
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, {});
+		DrawStats::NoteDraw(DrawStats::NowNs() - draw_start,
+		                    static_cast<uint64_t>(buffer.GetContext().GetGpu().GetFrameNum()));
 	}
 	ResetBindings();
 	return emit.has_value();

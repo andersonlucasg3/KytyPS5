@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/gpuTrace.h"
+#include "graphics/host_gpu/renderer/gpuWaitStats.h"
 
 namespace Libs::Graphics {
 
@@ -36,6 +37,7 @@ void MasterSemaphore::Refresh() {
 }
 
 void MasterSemaphore::Wait(uint64_t tick) {
+	GpuWaitStats::NoteSemaphoreWaitCall();
 	if (IsFree(tick)) {
 		return;
 	}
@@ -51,7 +53,10 @@ void MasterSemaphore::Wait(uint64_t tick) {
 
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
-	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+
+	const auto wait_start = GpuWaitStats::NowNs();
+	const auto result     = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+	GpuWaitStats::NoteSemaphoreBlocked(GpuWaitStats::NowNs() - wait_start);
 	if (result != vk::Result::eSuccess) {
 		GpuTrace::Dump(vk::to_string(result).c_str(), tick, KnownGpuTick(), CurrentTick());
 	}

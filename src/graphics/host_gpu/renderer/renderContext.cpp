@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/gpuWaitStats.h"
 #include "graphics/presentation/videoOut.h"
 #include "libs/errno.h"
 
@@ -148,6 +149,13 @@ void RenderContext::UnmapMemoryRanges(Ranges ranges) {
 		EXIT("unsupported memory unmap from an asynchronous GPU completion\n");
 	}
 	const auto unmap = [this, ranges] {
+		uint64_t range_count = 0;
+		uint64_t range_bytes = 0;
+		for (const auto& [vaddr, size]: ranges) {
+			range_count++;
+			range_bytes += size;
+		}
+		GpuWaitStats::NoteUnmapCall(range_count, range_bytes);
 		if (m_command_scheduler.Active() &&
 		    std::ranges::any_of(ranges, [this](const auto& range) {
 			    const auto& [vaddr, size] = range;
@@ -155,9 +163,27 @@ void RenderContext::UnmapMemoryRanges(Ranges ranges) {
 			           m_texture_cache.IsRegionRegistered(vaddr, size) ||
 			           m_command_scheduler.HasPendingPriorityOperations(GuestRange{.address = vaddr, .size = size});
 		    })) {
-			const auto tick = m_command_scheduler.CurrentTick();
+			// Which predicate matched decides what the Finish protects; the classification costs
+			// nothing next to the wait it precedes.
+			bool buffer   = false;
+			bool texture  = false;
+			bool priority = false;
+			for (const auto& [vaddr, size]: ranges) {
+				buffer   = buffer || m_buffer_cache.IsRegionRegistered(vaddr, size);
+				texture  = texture || m_texture_cache.IsRegionRegistered(vaddr, size);
+				priority = priority ||
+				           m_command_scheduler.HasPendingPriorityOperations(
+				               GuestRange{.address = vaddr, .size = size});
+			}
+			const auto tick         = m_command_scheduler.CurrentTick();
+			const auto finish_start = GpuWaitStats::NowNs();
 			m_command_scheduler.Finish();
+			const auto finish_ns    = GpuWaitStats::NowNs() - finish_start;
+			const auto waitop_start = GpuWaitStats::NowNs();
 			m_command_scheduler.WaitPriorityOperations(tick);
+			const auto waitop_ns = GpuWaitStats::NowNs() - waitop_start;
+			GpuWaitStats::NoteUnmapFinish(range_count, range_bytes, buffer, texture, priority,
+			                              finish_ns, waitop_ns);
 		}
 		for (const auto& [vaddr, size]: ranges) {
 			m_buffer_cache.InvalidateMemory(vaddr, size);
