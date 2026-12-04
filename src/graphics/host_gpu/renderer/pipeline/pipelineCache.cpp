@@ -178,17 +178,17 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 }
 
 // KYTY_ASYNC_PIPELINE: a draw that misses the cache queues its pipeline for the prefetch workers
-// and skips the frame, so the render thread never creates a pipeline inline. Reads the environment
-// once; off unless set to a nonzero value.
+// and skips the frame, so the render thread never creates a pipeline inline. On by default: an
+// inline driver compile stalls the frame for as long as the vendor compiler runs.
+// KYTY_ASYNC_PIPELINE=0 restores the inline path for an A/B.
 bool AsyncPipelineEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_ASYNC_PIPELINE");
-		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+		if (value != nullptr && std::strcmp(value, "0") == 0) {
+			PipelineCacheLog("PSO async: disabled (KYTY_ASYNC_PIPELINE=0); creating pipelines inline");
 			return false;
 		}
-		PipelineCacheLog("PSO async: pipeline creation moved off the render thread "
-		                 "(KYTY_ASYNC_PIPELINE={})",
-		                 value);
+		PipelineCacheLog("PSO async: pipeline creation moved off the render thread (default)");
 		return true;
 	}();
 	return enabled;
