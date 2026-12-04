@@ -37,6 +37,9 @@ public:
 
 	[[nodiscard]] bool Enabled() const { return m_pool != nullptr; }
 
+	// KYTY_OCCLUSION_QUERIES=0: no pool ever exists, so the dumps stay always-visible.
+	[[nodiscard]] bool ForcedOff() const { return m_forced_off; }
+
 	// Creates the query pool on first use, when the device supports host query resets.
 	[[nodiscard]] bool Enable();
 
@@ -53,11 +56,7 @@ public:
 	// A PIXEL_PIPE_STAT_DUMP to address, after the draws recorded so far.
 	void Dump(uint64_t address);
 	// Waits for the GPU to run the dumps and writes their counters.
-	void Publish() {
-		if (!m_dumps.empty()) {
-			PublishDumps();
-		}
-	}
+	void Publish();
 
 private:
 	struct PendingDump {
@@ -76,6 +75,7 @@ private:
 	vk::Device               m_device;
 	vk::QueryPool            m_pool;
 	vk::QueryControlFlags    m_control;
+	bool                     m_forced_off = false;
 	std::vector<PendingDump> m_dumps;
 	std::vector<uint64_t>    m_results;
 	uint32_t                 m_open      = 0;

@@ -1059,25 +1059,35 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 				queries.Dump(event_address);
 				break;
 			}
-			// The dump is a point between draws: creating the pool here keeps every begin/end pair
-			// of the following draws intact, and the queries already recorded had none.
-			if (queries.Enable()) {
-				m_renderer.GetGraphics().occlusion_queries_enabled = true;
-				static std::once_flag enabled_once;
-				std::call_once(enabled_once, [] {
-					Log::WriteToConsoleAndLog("Graphics: occlusion queries enabled at runtime\n");
+			// KYTY_OCCLUSION_QUERIES=0 never creates the pool: the runtime enable is skipped and the
+			// dump is answered as always-visible below.
+			if (queries.ForcedOff()) {
+				static std::once_flag forced_off_once;
+				std::call_once(forced_off_once, [] {
+					Log::WriteToConsoleAndLog("Graphics: occlusion-counter dump stays always-visible: "
+					                          "queries forced off by KYTY_OCCLUSION_QUERIES=0\n");
 				});
-				queries.Dump(event_address);
-				break;
+			} else {
+				// The dump is a point between draws: creating the pool here keeps every begin/end
+				// pair of the following draws intact, and the queries already recorded had none.
+				if (queries.Enable()) {
+					m_renderer.GetGraphics().occlusion_queries_enabled = true;
+					static std::once_flag enabled_once;
+					std::call_once(enabled_once, [] {
+						Log::WriteToConsoleAndLog("Graphics: occlusion queries enabled at runtime\n");
+					});
+					queries.Dump(event_address);
+					break;
+				}
+				static std::once_flag warning_once;
+				std::call_once(warning_once, [] {
+					std::printf("Warning: game uses occlusion queries, which are treated as always "
+					            "visible because the device has no host query reset; GPU usage may "
+					            "be higher and FPS may be lower.\n");
+				});
 			}
-			static std::once_flag warning_once;
-			std::call_once(warning_once, [] {
-				std::printf("Warning: game uses occlusion queries, which are treated as always "
-				            "visible because the device has no host query reset; GPU usage may be "
-				            "higher and FPS may be lower.\n");
-			});
 
-			// Without host occlusion queries, publish an always-visible result. The PS5 layout
+			// Without occlusion queries, publish an always-visible result. The PS5 layout
 			// contains one interleaved begin/end pair per DB, and bit 63 marks a result ready.
 			constexpr uint64_t ready_bit    = 1ull << 63u;
 			constexpr uint64_t counter_mask = ready_bit - 1u;
