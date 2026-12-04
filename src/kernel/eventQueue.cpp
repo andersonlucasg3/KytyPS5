@@ -7,6 +7,7 @@
 #include "common/threads.h"
 #include "common/timer.h"
 #include "kernel/descriptors.h"
+#include "kernel/kwaitTrace.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
@@ -394,12 +395,19 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 		return KERNEL_ERROR_EBADF;
 	}
 
+	// Reports the whole wait, including the zero-event timeout this wrapper turns into ETIMEDOUT.
+	KwaitTrace::Scope kwait(
+	    "equeue", reinterpret_cast<const void*>(static_cast<uintptr_t>(eq)),
+	    {.timeout_us = timo != nullptr ? *timo : 0,
+	     .name       = owner->GetName().c_str(),
+	     .infinite   = timo == nullptr});
+
 	if (ev == nullptr) {
-		return KERNEL_ERROR_EFAULT;
+		return kwait.Result(KERNEL_ERROR_EFAULT);
 	}
 
 	if (num < 1) {
-		return KERNEL_ERROR_EINVAL;
+		return kwait.Result(KERNEL_ERROR_EINVAL);
 	}
 
 	EXIT_NOT_IMPLEMENTED(out == nullptr);
@@ -417,14 +425,17 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 	}
 
 	if (*out == KERNEL_ERROR_EBADF) {
-		return KERNEL_ERROR_EBADF;
+		kwait.Out(*out);
+		return kwait.Result(KERNEL_ERROR_EBADF);
 	}
 	if (*out == 0) {
 		LOGF("\tEqueue wait timedout: %s\n", owner->GetName().c_str());
-		return KERNEL_ERROR_ETIMEDOUT;
+		kwait.Out(0);
+		return kwait.Result(KERNEL_ERROR_ETIMEDOUT);
 	}
 
-	return OK;
+	kwait.Out(*out);
+	return kwait.Result(OK);
 }
 
 int KYTY_SYSV_ABI KernelAddUserEvent(KernelEqueue eq, int id) {

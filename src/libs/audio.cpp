@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "common/trace.h"
+#include "kernel/kwaitTrace.h"
 #include "kernel/pthread.h"
 #include "libs/audio_internal.h"
 #include "libs/controller.h"
@@ -441,6 +442,8 @@ bool Audio::QueueSdlAudio(int handle, PortOut* port, const void* data, bool bloc
 
 	uint32_t min_queued_size = 0;
 	if (blocking) {
+		// The queue-drain loop below is an audio wait of its own; it gives up after 200 ms.
+		LibKernel::KwaitTrace::Scope kwait("audio", port, {.timeout_us = 200000});
 		const auto buffer_us = port->freq != 0 ? (1000000ULL * port->samples_num) / port->freq : 0;
 		const auto buffers =
 		    buffer_us != 0
@@ -460,6 +463,8 @@ bool Audio::QueueSdlAudio(int handle, PortOut* port, const void* data, bool bloc
 			Common::Thread::SleepMicro(1000);
 			queued = SDL_GetAudioStreamQueued(port->stream);
 		}
+		// 1: the 200 ms cap was hit and the stream was cleared; 0: the queue drained.
+		kwait.Result((trace_flags & 2) != 0 ? 1 : 0);
 		if (trace.Active()) {
 			trace.U("waited_us", LibKernel::KernelGetProcessTime() - wait_start);
 		}

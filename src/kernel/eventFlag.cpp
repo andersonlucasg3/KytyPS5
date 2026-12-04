@@ -3,6 +3,7 @@
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "kernel/kwaitTrace.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
@@ -125,10 +126,19 @@ int KernelEventFlagPrivate::Poll(uint64_t bits, uint32_t mode, uint64_t* result)
 
 int KernelEventFlagPrivate::Wait(uint64_t bits, uint32_t mode, uint64_t* result,
                                  KernelUseconds* timeout) {
+	// Constructed before the lock, so its destructor writes the line after the lock is released.
+	KwaitTrace::Scope kwait("eventflag", this,
+	                        {.bits       = bits,
+	                         .mode       = mode,
+	                         .timeout_us = timeout != nullptr ? *timeout : 0,
+	                         .has_bits   = true,
+	                         .has_mode   = true,
+	                         .infinite   = timeout == nullptr});
+
 	Common::LockGuard lock(m_mutex);
 
 	if (int ret = TakeLocked(bits, mode, result); ret != KERNEL_ERROR_EBUSY) {
-		return ret;
+		return kwait.Result(ret);
 	}
 
 	Waiter waiter {.bits = bits, .mode = mode};
@@ -164,7 +174,7 @@ int KernelEventFlagPrivate::Wait(uint64_t bits, uint32_t mode, uint64_t* result,
 	}
 
 	*result = waiter.result;
-	return waiter.error;
+	return kwait.Result(waiter.error);
 }
 
 void KernelEventFlagPrivate::Set(uint64_t bits) {

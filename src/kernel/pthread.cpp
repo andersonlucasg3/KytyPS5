@@ -10,6 +10,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "kernel/kwaitTrace.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -2840,6 +2841,11 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 		return KERNEL_ERROR_EPERM;
 	}
 
+	// Constructed before the lock, so its destructor writes the line after the cond lock is
+	// released.
+	KwaitTrace::Scope kwait("pthread_cond", cond_value,
+	                        {.timeout_us = usec, .name = cond_value->name.c_str()});
+
 	std::unique_lock cond_lock(cond_value->m);
 	auto*            thread          = g_pthread_self;
 	const auto       thread_sequence = thread->cond_sequence;
@@ -2849,7 +2855,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 	int      result  = NativeMutexUnlock(mutex_value, &recurse);
 	if (result != OK) {
 		CondRemoveWaiter(cond_value, thread);
-		return (result == EPERM ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EINVAL);
+		return kwait.Result(result == EPERM ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EINVAL);
 	}
 
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(usec);
@@ -2885,11 +2891,11 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 	// LOGF("\tcond timedwait: %s, %d\n", (*cond)->name.c_str(), result);
 
 	switch (result) {
-		case 0: return OK;
-		case ETIMEDOUT: return KERNEL_ERROR_ETIMEDOUT;
-		case EPERM: return KERNEL_ERROR_EPERM;
+		case 0: return kwait.Result(OK);
+		case ETIMEDOUT: return kwait.Result(KERNEL_ERROR_ETIMEDOUT);
+		case EPERM: return kwait.Result(KERNEL_ERROR_EPERM);
 		case EINVAL:
-		default: return KERNEL_ERROR_EINVAL;
+		default: return kwait.Result(KERNEL_ERROR_EINVAL);
 	}
 }
 
@@ -2923,6 +2929,20 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 		return KERNEL_ERROR_EPERM;
 	}
 
+	const auto now          = std::chrono::steady_clock::now();
+	const auto remaining_us = deadline > now
+	                              ? std::chrono::duration_cast<std::chrono::microseconds>(
+	                                    deadline - now)
+	                                    .count()
+	                              : 0;
+
+	// Constructed before the lock, so its destructor writes the line after the cond lock is
+	// released.
+	KwaitTrace::Scope kwait(
+	    "pthread_cond", cond_value,
+	    {.timeout_us = static_cast<uint32_t>(std::min<int64_t>(remaining_us, UINT32_MAX)),
+	     .name       = cond_value->name.c_str()});
+
 	std::unique_lock cond_lock(cond_value->m);
 	auto*            thread          = g_pthread_self;
 	const auto       thread_sequence = thread->cond_sequence;
@@ -2932,7 +2952,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 	int      result  = NativeMutexUnlock(mutex_value, &recurse);
 	if (result != OK) {
 		CondRemoveWaiter(cond_value, thread);
-		return (result == EPERM ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EINVAL);
+		return kwait.Result(result == EPERM ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EINVAL);
 	}
 
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
@@ -2961,11 +2981,11 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 	}
 
 	switch (result) {
-		case 0: return OK;
-		case ETIMEDOUT: return KERNEL_ERROR_ETIMEDOUT;
-		case EPERM: return KERNEL_ERROR_EPERM;
+		case 0: return kwait.Result(OK);
+		case ETIMEDOUT: return kwait.Result(KERNEL_ERROR_ETIMEDOUT);
+		case EPERM: return kwait.Result(KERNEL_ERROR_EPERM);
 		case EINVAL:
-		default: return KERNEL_ERROR_EINVAL;
+		default: return kwait.Result(KERNEL_ERROR_EINVAL);
 	}
 }
 
@@ -2993,6 +3013,11 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 		return KERNEL_ERROR_EPERM;
 	}
 
+	// Constructed before the lock, so its destructor writes the line after the cond lock is
+	// released.
+	KwaitTrace::Scope kwait("pthread_cond", cond_value,
+	                        {.name = cond_value->name.c_str(), .infinite = true});
+
 	std::unique_lock cond_lock(cond_value->m);
 	auto*            thread          = g_pthread_self;
 	const auto       thread_sequence = thread->cond_sequence;
@@ -3002,7 +3027,7 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 	int      result  = NativeMutexUnlock(mutex_value, &recurse);
 	if (result != OK) {
 		CondRemoveWaiter(cond_value, thread);
-		return (result == EPERM ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EINVAL);
+		return kwait.Result(result == EPERM ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EINVAL);
 	}
 
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
@@ -3016,10 +3041,10 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 	result = NativeMutexLockRecurse(mutex_value, recurse);
 
 	switch (result) {
-		case 0: return OK;
-		case EPERM: return KERNEL_ERROR_EPERM;
+		case 0: return kwait.Result(OK);
+		case EPERM: return kwait.Result(KERNEL_ERROR_EPERM);
 		case EINVAL:
-		default: return KERNEL_ERROR_EINVAL;
+		default: return kwait.Result(KERNEL_ERROR_EINVAL);
 	}
 }
 
@@ -3834,13 +3859,16 @@ void KYTY_SYSV_ABI KernelSetThreadDtors(thread_dtors_func_t dtors) {
 }
 
 int KYTY_SYSV_ABI KernelUsleep(KernelUseconds microseconds) {
+	KwaitTrace::Scope kwait("usleep", nullptr, {.timeout_us = microseconds});
 	SleepNanoInSlices(uint64_t {microseconds} * 1000u);
-	return OK;
+	return kwait.Result(OK);
 }
 
 unsigned int KYTY_SYSV_ABI KernelSleep(unsigned int seconds) {
+	KwaitTrace::Scope kwait("sleep", nullptr,
+	                        {.timeout_us = static_cast<uint64_t>(seconds) * 1000000u});
 	SleepNanoInSlices(seconds * NANOS_PER_SEC);
-	return OK;
+	return kwait.Result(OK);
 }
 
 int KYTY_SYSV_ABI KernelNanosleep(const KernelTimespec* rqtp, KernelTimespec* rmtp) {
@@ -3860,6 +3888,8 @@ int KYTY_SYSV_ABI KernelNanosleep(const KernelTimespec* rqtp, KernelTimespec* rm
 	uint64_t nanos =
 	    static_cast<uint64_t>(rqtp->tv_sec) * 1000000000ull + static_cast<uint64_t>(rqtp->tv_nsec);
 
+	KwaitTrace::Scope kwait("nanosleep", nullptr, {.timeout_us = nanos / 1000});
+
 	SleepNanoInSlices(nanos);
 
 	if (rmtp != nullptr) {
@@ -3867,7 +3897,7 @@ int KYTY_SYSV_ABI KernelNanosleep(const KernelTimespec* rqtp, KernelTimespec* rm
 		rmtp->tv_nsec = 0;
 	}
 
-	return OK;
+	return kwait.Result(OK);
 }
 
 int KYTY_SYSV_ABI PthreadKeyCreate(PthreadKey* key, pthread_key_destructor_func_t destructor) {
