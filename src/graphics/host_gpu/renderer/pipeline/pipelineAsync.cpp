@@ -20,8 +20,9 @@ namespace {
 // A translation no draw asked for in this long is dropped; a draw that still needs it translates
 // it again. Keeps the retained IR of scenes the game has moved past bounded.
 constexpr uint64_t ReadyTimeoutMs = 60000;
-// Above this many translations in flight, new ones run on the render thread as they did before,
-// so a frame that brings hundreds of new shaders cannot grow the queue without bound.
+// Above this many translations in flight, new requests are not queued: the draw is skipped and
+// asks again next frame, so a frame that brings hundreds of new shaders cannot grow the queue
+// without bound or translate on the render thread.
 constexpr size_t MaxTranslationsInFlight = 32;
 // Spacing of the status line while translations are pending.
 constexpr uint64_t ReportIntervalMs = 2000;
@@ -230,11 +231,11 @@ PipelineCache::ShaderTranslationRequest PipelineCache::RequestShaderTranslation(
 	if (async->in_flight.size() >= MaxTranslationsInFlight) {
 		static std::atomic<uint32_t> logs {0};
 		if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
-			LOGF("Async shader compile: %zu translations in flight; translating shader 0x%016" PRIx64
-			     " on the render thread\n",
+			LOGF("Async shader compile: %zu translations in flight; draws needing shader "
+			     "0x%016" PRIx64 " are skipped until a slot opens\n",
 			     async->in_flight.size(), key.hash);
 		}
-		return ShaderTranslationRequest::Unavailable;
+		return ShaderTranslationRequest::Pending;
 	}
 	auto inputs = std::make_shared<AsyncShaderCompile::StageInputs>();
 	inputs->key       = key;
