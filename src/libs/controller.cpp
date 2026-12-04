@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -1399,6 +1400,42 @@ int KYTY_SYSV_ABI PadIsRemoteController(int handle, bool* is_remote) {
 	return OK;
 }
 
+// KYTY_PAD_AUTO_CROSS: opt-in synthetic Cross press for advancing a title screen or cutscene
+// without host input. The counter advances once per state sample, and Cross is held for the
+// first 30 of every 60 samples: 0.5 s pressed and 0.5 s released when the game polls at 60 Hz.
+constexpr uint32_t AUTO_CROSS_PRESSED_SAMPLES = 30;
+constexpr uint32_t AUTO_CROSS_PERIOD_SAMPLES  = 60;
+
+static std::atomic<uint32_t> g_auto_cross_samples {0};
+
+// Reads the environment once; off unless KYTY_PAD_AUTO_CROSS is set to a non-zero value.
+static bool AutoCrossEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PAD_AUTO_CROSS");
+		const bool  on    = value != nullptr && value[0] != '\0' && value[0] != '0';
+		if (on) {
+			LOGF("KYTY_PAD_AUTO_CROSS: pulsing Cross, pressed on samples 0-%u of every %u\n",
+			     AUTO_CROSS_PRESSED_SAMPLES - 1, AUTO_CROSS_PERIOD_SAMPLES);
+		}
+		return on;
+	}();
+
+	return enabled;
+}
+
+static void PadApplyAutoCross(ControllerState* state) {
+	if (!AutoCrossEnabled()) {
+		return;
+	}
+
+	EXIT_IF(state == nullptr);
+
+	const uint32_t sample = g_auto_cross_samples.fetch_add(1, std::memory_order_relaxed);
+	if (sample % AUTO_CROSS_PERIOD_SAMPLES < AUTO_CROSS_PRESSED_SAMPLES) {
+		state->buttons |= PAD_BUTTON_CROSS;
+	}
+}
+
 int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	PRINT_NAME();
 
@@ -1414,6 +1451,8 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	ControllerState state;
 
 	PlayerForHandle(handle)->ReadState(&state, &connected, &connected_count);
+
+	PadApplyAutoCross(&state);
 
 	pad_fill_data(data, state, connected, connected_count);
 
@@ -1448,6 +1487,7 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 	}
 
 	for (int i = 0; i < ret_num; i++) {
+		PadApplyAutoCross(&states[i]);
 		pad_fill_data(&data[i], states[i], connected, connected_count);
 	}
 
