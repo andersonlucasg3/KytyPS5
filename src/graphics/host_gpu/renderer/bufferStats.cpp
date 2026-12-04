@@ -37,9 +37,11 @@ enum class Sum : size_t {
 	Copies,    // Packed vk::BufferCopy ranges in those calls.
 	Bytes,     // Their total size, as packed into the download buffer.
 	Samples,   // Downloads the top list was sampled from.
-	Sync,      // Synchronous downloads that waited on the current tick.
-	SyncNs,    // Time spent in CommandScheduler::Wait + WaitPriorityOperations.
-	Async,     // Asynchronous downloads, published by a priority operation.
+	Sync,          // Synchronous downloads that waited on the current tick.
+	SyncNs,        // Time spent in CommandScheduler::Wait + WaitPriorityOperations.
+	Async,         // Asynchronous downloads, published by a priority operation.
+	Prefetch,      // Asynchronous downloads queued by BufferCache's prefetch.
+	PrefetchBytes, // Guest bytes those prefetch downloads covered.
 	Count
 };
 
@@ -135,9 +137,11 @@ void LogStats(Stats& stats) {
 	const auto copies    = delta(Sum::Copies);
 	const auto bytes     = delta(Sum::Bytes);
 	const auto samples   = delta(Sum::Samples);
-	const auto sync      = delta(Sum::Sync);
-	const auto sync_ns   = delta(Sum::SyncNs);
-	const auto async     = delta(Sum::Async);
+	const auto sync           = delta(Sum::Sync);
+	const auto sync_ns        = delta(Sum::SyncNs);
+	const auto async          = delta(Sum::Async);
+	const auto prefetch       = delta(Sum::Prefetch);
+	const auto prefetch_bytes = delta(Sum::PrefetchBytes);
 
 	std::vector<std::pair<uint64_t, uint64_t>> top;
 	{
@@ -167,12 +171,12 @@ void LogStats(Stats& stats) {
 	const auto line       = fmt::format(
 	    "[BUF] dt={:.2f}s calls={} ({:.1f}/s) downloads={} ({:.1f}/s) copies={} ({:.1f}/s) "
 	    "bytes={:.2f}MiB ({:.2f}MiB/s) avg={:.1f}KiB max={:.1f}KiB | sync={} ({:.1f}/s) "
-	    "wait_s={:.2f} ({:.1f}%) wait_ms avg={:.2f} max={:.2f} waits/s={:.1f} | async={} | "
-	    "sampled={} top{}",
+	    "wait_s={:.2f} ({:.1f}%) wait_ms avg={:.2f} max={:.2f} waits/s={:.1f} | async={} "
+	    "prefetch={} ({:.1f}/s) prefetch_bytes={:.2f}MiB | sampled={} top{}",
 	    dt, calls, rate(calls), downloads, rate(downloads), copies, rate(copies), MiB(bytes),
 	    MiB(bytes) / dt, avg(bytes, downloads) / 1024.0, KiB(peak(Peak::Bytes)), sync,
 	    rate(sync), wait_s, wait_share, avg(sync_ns, sync) / 1.0e6, Ms(peak(Peak::SyncNs)),
-	    rate(sync), async, samples, top_text);
+	    rate(sync), async, prefetch, rate(prefetch), MiB(prefetch_bytes), samples, top_text);
 	LOGF("%s\n", line.c_str());
 }
 
@@ -236,6 +240,15 @@ void NoteAsync() {
 		return;
 	}
 	Add(stats, Sum::Async);
+}
+
+void NotePrefetch(uint64_t bytes) {
+	auto& stats = Get();
+	if (!stats.enabled) {
+		return;
+	}
+	Add(stats, Sum::Prefetch);
+	Add(stats, Sum::PrefetchBytes, bytes);
 }
 
 } // namespace Libs::Graphics::BufferStats

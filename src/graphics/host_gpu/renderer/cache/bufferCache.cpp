@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -30,6 +31,23 @@ constexpr uint64_t MiB           = 1024 * 1024;
 constexpr uint64_t GdsBufferSize = 64 * 1024;
 // GPU-modified ranges come as many small scattered islands, so a readback widens to a window.
 constexpr uint64_t DownloadWindowSize = 512 * 1024;
+// The prefetch shares the 64 MiB download ring, so one suspend point reserves at most its size.
+constexpr uint64_t PrefetchBudget      = 64 * MiB;
+constexpr size_t   PrefetchBufferLimit = 1024;
+
+bool BufferPrefetchEnabled() {
+	// Off unless KYTY_BUF_PREFETCH is present and not "0".
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_BUF_PREFETCH");
+		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+			return false;
+		}
+		LOGF("GPU: buffer prefetch enabled (KYTY_BUF_PREFETCH=%s) budget=64MiB buffers=1024\n",
+		     value);
+		return true;
+	}();
+	return enabled;
+}
 
 std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandScheduler& scheduler,
                                         StreamBuffer& staging, uint64_t size, uint64_t alignment,
@@ -675,7 +693,40 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionCpuModified(vaddr, size);
 }
 
+void BufferCache::PrefetchDirtyBuffers() {
+	if (!BufferPrefetchEnabled()) {
+		return;
+	}
+	uint64_t budget = PrefetchBudget;
+	size_t   count  = 0;
+	for (const auto& [address, id]: m_buffers) {
+		(void)address;
+		if (budget == 0 || count == PrefetchBufferLimit) {
+			break;
+		}
+		auto&    buffer = m_slot_buffers[id];
+		uint64_t dirty  = 0;
+		m_gpu_modified_ranges.ForEachInRange(buffer.CpuAddress(), buffer.Size(),
+		    [&dirty](uint64_t begin, uint64_t end) { dirty += end - begin; });
+		if (dirty == 0 || dirty > budget) {
+			continue;
+		}
+		if (!DownloadBufferMemory<true>(buffer, buffer.CpuAddress(), buffer.Size())) {
+			continue;
+		}
+		// The queued download owns these bytes now. Leaving the pages GPU-dirty makes the guest's
+		// next write fail the tracker's CPU/GPU conflict check instead of resolving it, so hand
+		// ownership over with the range.
+		m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
+		BufferStats::NotePrefetch(dirty);
+		budget -= dirty;
+		count++;
+	}
+}
+
 void BufferCache::RunGarbageCollector() {
+	// Anticipates the guest readbacks of this frame while the download can still overlap them.
+	PrefetchDirtyBuffers();
 	const auto tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();

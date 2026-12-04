@@ -148,6 +148,8 @@ private:
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
+	// KYTY_BUF_PREFETCH: queues asynchronous downloads for GPU-dirty buffers at the suspend point.
+	void PrefetchDirtyBuffers();
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;

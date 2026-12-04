@@ -15,6 +15,8 @@ namespace Libs::Graphics::BufferStats {
 // size in the download buffer; zero copies means no dirty range was found and nothing was
 // transferred.
 void NoteCall(uint64_t buffer_address, uint64_t copies, uint64_t bytes);
+// A download that BufferCache's KYTY_BUF_PREFETCH queued at the suspend point, in guest bytes.
+void NotePrefetch(uint64_t bytes);
 // The synchronous mode's wait on the current tick, before the host copy is published.
 void NoteSyncWait(uint64_t ns);
 void NoteAsync();
