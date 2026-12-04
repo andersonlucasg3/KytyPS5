@@ -415,8 +415,17 @@ static ImageViewInfo TextureViewInfo(const ShaderRecompiler::IR::ImageResource& 
 	return view;
 }
 
-static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, bool metadata,
-                                  uint32_t view_levels, uint32_t& base_level) {
+// UpdateSize computes only from the ImageInfo inputs, so a resolve can reuse an identical result.
+static void UpdateImageInfo(ResolveCache& resolve_cache, ImageInfo& info) {
+	if (!resolve_cache.TryImageInfo(info, info)) {
+		info.UpdateSize();
+		resolve_cache.StoreImageInfo(info);
+	}
+}
+
+static bool ResolveTextureMipView(ResolveCache& resolve_cache, ImageInfo& info,
+                                  uint32_t physical_levels, bool metadata, uint32_t view_levels,
+                                  uint32_t& base_level) {
 	if (!info.IsTiled()) {
 		return false;
 	}
@@ -429,8 +438,8 @@ static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, boo
 		physical_levels = view_levels;
 	}
 	physical.resources.levels = physical_levels;
-	physical.UpdateSize();
-	info.UpdateSize();
+	UpdateImageInfo(resolve_cache, physical);
+	UpdateImageInfo(resolve_cache, info);
 	const auto same_mip = [&](uint32_t target, uint32_t source) {
 		return physical.mip_layout[target] == info.mip_layout[source] &&
 		       physical.MipExtent(target) == info.MipExtent(source);
@@ -602,7 +611,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		desc.info.metadata.kind = ImageMetadataKind::Dcc;
 	}
 	if (levels > physical_levels) {
-		if (!ResolveTextureMipView(desc.info, physical_levels,
+		if (!ResolveTextureMipView(m_context.GetResolveCache(), desc.info, physical_levels,
 		                           !resource.r128 && descriptor.MetaCompress(), view_levels,
 		                           view_base)) {
 			// The layout stores no mip past MAX_MIP here, so a view starting in the chain ends at
@@ -617,10 +626,10 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 			view_levels                = physical_levels - base_level;
 			desc.info.resources.levels = physical_levels;
 			desc.info.data.size        = 0;
-			desc.info.UpdateSize();
+			UpdateImageInfo(m_context.GetResolveCache(), desc.info);
 		}
 	} else {
-		desc.info.UpdateSize();
+		UpdateImageInfo(m_context.GetResolveCache(), desc.info);
 	}
 	trace.U("bytes", desc.info.data.size);
 	// Image heaps keep the descriptors of unmapped textures, which PS5 never samples, whatever
