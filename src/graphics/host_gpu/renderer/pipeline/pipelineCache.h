@@ -408,6 +408,10 @@ private:
 
 		struct Worker {
 			std::thread thread;
+			// The worker's own pipeline cache, created on its thread; null unless
+			// KYTY_PREFETCH_CACHE_PER_WORKER is set, and null when creation failed so the
+			// worker falls back to the shared driver cache.
+			vk::PipelineCache cache = nullptr;
 			// Set under m_mutex before the thread exits, so a later enqueue reaps it.
 			bool finished = false;
 		};
@@ -437,8 +441,8 @@ private:
 		                                               const DrawRenderState&      state,
 		                                               bool                        immediate);
 		void WorkerLoop(Worker& worker);
-		void Compile(const ComputeJob& job);
-		void Compile(const GraphicsJob& job);
+		void Compile(const ComputeJob& job, vk::PipelineCache cache);
+		void Compile(const GraphicsJob& job, vk::PipelineCache cache);
 		// Writes the throughput line, at most once per StatusInterval.
 		void LogStatus();
 

@@ -28,9 +28,40 @@ namespace Libs::Graphics {
 
 namespace {
 
-constexpr uint32_t LookaheadWindowDwords = 2048;
-constexpr uint32_t LookaheadWindowEvents = 32;
-constexpr uint32_t MaxSkipLogs           = 64;
+constexpr uint32_t DefaultLookaheadWindowDwords = 2048;
+constexpr uint32_t DefaultLookaheadWindowEvents = 32;
+constexpr uint32_t MaxSkipLogs                  = 64;
+
+// Scan window of the lookahead: KYTY_LOOKAHEAD_DWORDS (clamped to 256..65536) and
+// KYTY_LOOKAHEAD_EVENTS (clamped to 4..4096). Read once and logged once for the run.
+struct LookaheadWindow {
+	uint32_t dwords = DefaultLookaheadWindowDwords;
+	uint32_t events = DefaultLookaheadWindowEvents;
+};
+
+const LookaheadWindow& GetLookaheadWindow() {
+	static const LookaheadWindow window = [] {
+		const auto read = [](const char* name, uint32_t fallback, uint32_t min, uint32_t max) {
+			const char* value = std::getenv(name);
+			if (value == nullptr || value[0] == '\0') {
+				return fallback;
+			}
+			char*      end    = nullptr;
+			const auto parsed = std::strtoul(value, &end, 10);
+			if (end == value || *end != '\0') {
+				return fallback;
+			}
+			return static_cast<uint32_t>(std::clamp<unsigned long>(parsed, min, max));
+		};
+		LookaheadWindow result;
+		result.dwords = read("KYTY_LOOKAHEAD_DWORDS", DefaultLookaheadWindowDwords, 256, 65536);
+		result.events = read("KYTY_LOOKAHEAD_EVENTS", DefaultLookaheadWindowEvents, 4, 4096);
+		LOGF("GPU: pipeline prefetch lookahead window dw=%" PRIu32 " events=%" PRIu32 "\n",
+		     result.dwords, result.events);
+		return result;
+	}();
+	return window;
+}
 
 // Sets the lookahead's shader cache policy for one scan and restores it on every exit.
 class LookaheadCacheOnlyScope {
@@ -429,6 +460,7 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 
 	Common::LockGuard lock(m_renderer.GetMutex());
 
+	const auto&   window      = GetLookaheadWindow();
 	uint32_t      scanned     = 0;
 	uint32_t      events      = 0;
 	uint32_t      skipped     = 0;
@@ -440,8 +472,7 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 		stop_opcode = opcode_value;
 		stopped     = true;
 	};
-	while (offset_dw < total_dw && scanned < LookaheadWindowDwords &&
-	       events < LookaheadWindowEvents) {
+	while (offset_dw < total_dw && scanned < window.dwords && events < window.events) {
 		const auto header    = commands[offset_dw];
 		const auto remaining = total_dw - offset_dw;
 		const auto packet_dw = Pm4::PacketSizeDw(header);
@@ -677,7 +708,7 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 	if (!stopped) {
 		if (offset_dw >= total_dw) {
 			stop_reason = LookaheadStop::EndOfBuffer;
-		} else if (scanned >= LookaheadWindowDwords) {
+		} else if (scanned >= window.dwords) {
 			stop_reason = LookaheadStop::WindowDwords;
 		} else {
 			stop_reason = LookaheadStop::WindowEvents;

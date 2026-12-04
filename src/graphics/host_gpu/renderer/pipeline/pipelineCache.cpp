@@ -212,6 +212,37 @@ std::chrono::milliseconds AsyncPipelineWait() {
 	return resolved;
 }
 
+// KYTY_PREFETCH_CACHE_PER_WORKER: every prefetch worker creates its own vk::PipelineCache instead
+// of sharing the driver cache. A VkPipelineCache needs external synchronization, so a shared one
+// may serialize the workers inside the driver. Experimental and off by default.
+bool PerWorkerPipelineCacheEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PREFETCH_CACHE_PER_WORKER");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return enabled;
+}
+
+// The calling worker owns the returned cache; null means it keeps using the shared driver cache.
+vk::PipelineCache CreateWorkerPipelineCache(vk::Device device) {
+	// No initial data: the per-worker caches are not persisted, so they start empty.
+	vk::PipelineCacheCreateInfo create {};
+	vk::PipelineCache           cache  = nullptr;
+	const auto                  result = device.createPipelineCache(&create, nullptr, &cache);
+	if (result != vk::Result::eSuccess) {
+		// One line for the run: every worker would fail the same way.
+		static std::atomic<bool> logged {false};
+		if (!logged.exchange(true, std::memory_order_relaxed)) {
+			PipelineCacheLog(
+			    "PSO workers: per-worker pipeline cache creation failed ({}); using the shared "
+			    "driver cache",
+			    vk::to_string(result));
+		}
+		return nullptr;
+	}
+	return cache;
+}
+
 bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) {
 	// Scalar and unformatted buffer dependencies use the same backing as native raw loads.
 	// Image synchronization belongs to formatted buffer bindings, not these reads.
@@ -1888,6 +1919,9 @@ size_t PipelineCache::PrefetchQueue::WorkerLimit() {
 		}
 		PipelineCacheLog("PSO prefetch: worker limit {} (KYTY_PREFETCH_WORKERS={})", limit,
 		                 value != nullptr && value[0] != '\0' ? value : "default");
+		if (PerWorkerPipelineCacheEnabled()) {
+			PipelineCacheLog("PSO workers: per-worker pipeline cache enabled ({})", limit);
+		}
 		return limit;
 	}();
 	return resolved;
@@ -2130,6 +2164,11 @@ void PipelineCache::PrefetchQueue::WaitGraphics(std::size_t hash,
 }
 
 void PipelineCache::PrefetchQueue::WorkerLoop(Worker& worker) {
+	if (PerWorkerPipelineCacheEnabled()) {
+		worker.cache = CreateWorkerPipelineCache(m_cache.m_graphics.device);
+	}
+	// Private to this thread; the shared driver cache backs the default path and a failed create.
+	const auto cache = worker.cache != nullptr ? worker.cache : m_cache.m_driver_cache;
 	for (;;) {
 		Job job;
 		{
@@ -2152,18 +2191,22 @@ void PipelineCache::PrefetchQueue::WorkerLoop(Worker& worker) {
 				m_jobs.pop_front();
 			}
 		}
-		std::visit([this](const auto& queued) { Compile(queued); }, job);
+		std::visit([this, cache](const auto& queued) { Compile(queued, cache); }, job);
+	}
+	// After the loop, so no job of this worker can still use it.
+	if (worker.cache != nullptr) {
+		m_cache.m_graphics.device.destroyPipelineCache(worker.cache, nullptr);
+		worker.cache = nullptr;
 	}
 }
 
-void PipelineCache::PrefetchQueue::Compile(const ComputeJob& job) {
-	if (m_cache.m_driver_cache == nullptr) {
+void PipelineCache::PrefetchQueue::Compile(const ComputeJob& job, vk::PipelineCache cache) {
+	if (cache == nullptr) {
 		return;
 	}
 	Pipeline pipeline;
 	// Speculative compiles report a driver failure instead of aborting the emulator.
-	if (!CreatePipelineInternal(m_cache.m_graphics, pipeline, job.module, m_cache.m_driver_cache,
-	                            true)) {
+	if (!CreatePipelineInternal(m_cache.m_graphics, pipeline, job.module, cache, true)) {
 		m_cache.DestroyPipeline(pipeline);
 		if (m_failed.fetch_add(1, std::memory_order_relaxed) < MaxPrefetchLogs) {
 			PipelineCacheLog("PSO prefetch: compute pipeline 0x{:016x} failed", job.module.id);
@@ -2191,8 +2234,8 @@ void PipelineCache::PrefetchQueue::Compile(const ComputeJob& job) {
 	LogStatus();
 }
 
-void PipelineCache::PrefetchQueue::Compile(const GraphicsJob& job) {
-	if (m_cache.m_driver_cache == nullptr) {
+void PipelineCache::PrefetchQueue::Compile(const GraphicsJob& job, vk::PipelineCache cache) {
+	if (cache == nullptr) {
 		return;
 	}
 	std::array<const ShaderModule*, 4> stages {};
@@ -2203,8 +2246,7 @@ void PipelineCache::PrefetchQueue::Compile(const GraphicsJob& job) {
 	}
 	Pipeline pipeline;
 	// Speculative compiles report a driver failure instead of aborting the emulator.
-	if (!CreatePipelineInternal(m_cache.m_graphics, pipeline, job.key, stages,
-	                            m_cache.m_driver_cache, true)) {
+	if (!CreatePipelineInternal(m_cache.m_graphics, pipeline, job.key, stages, cache, true)) {
 		m_cache.DestroyPipeline(pipeline);
 		if (m_failed.fetch_add(1, std::memory_order_relaxed) < MaxPrefetchLogs) {
 			PipelineCacheLog("PSO prefetch: graphics pipeline 0x{:016x} failed", job.hash);
