@@ -15,6 +15,7 @@ namespace Common::Pkg {
 namespace {
 
 constexpr unsigned kMaxDecodeConcurrency = 4;
+constexpr unsigned kMaxDecodeThreads     = 32;
 
 constexpr size_t kMinBudgetMb     = 64;
 constexpr size_t kMaxBudgetMb     = 8192;
@@ -34,6 +35,20 @@ size_t ReadBudgetMb(const char* value) {
 		return 0;
 	}
 	return static_cast<size_t>(std::clamp<unsigned long long>(mb, kMinBudgetMb, kMaxBudgetMb));
+}
+
+// Returns the requested thread count clamped to [1, kMaxDecodeThreads], or 0
+// when the variable is unset/unparsable so the caller keeps the default.
+unsigned ReadDecodeThreads(const char* value) {
+	if (value == nullptr || value[0] == '\0' || value[0] == '-') {
+		return 0;
+	}
+	char*                    end     = nullptr;
+	const unsigned long long threads = std::strtoull(value, &end, 10);
+	if (end == value) {
+		return 0;
+	}
+	return static_cast<unsigned>(std::clamp<unsigned long long>(threads, 1, kMaxDecodeThreads));
 }
 
 } // namespace
@@ -69,6 +84,11 @@ std::shared_ptr<PkgBlockCache> PkgBlockCache::Shared() {
 }
 
 unsigned PkgBlockCache::DefaultDecodeConcurrency() noexcept {
+	const unsigned envThreads = ReadDecodeThreads(std::getenv("KYTY_PKG_DECODE_THREADS"));
+	if (envThreads != 0) {
+		LOGF("[PKGCACHE] decode_threads=%u (KYTY_PKG_DECODE_THREADS)\n", envThreads);
+		return envThreads;
+	}
 	const unsigned hw = std::thread::hardware_concurrency();
 	if (hw == 0) {
 		return 1;

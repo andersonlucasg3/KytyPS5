@@ -106,7 +106,8 @@ public:
 	// is supplied. One budget is shared by every default-attached reader.
 	static std::shared_ptr<PkgBlockCache> Shared();
 
-	// min(hardware_concurrency, 4), never zero.
+	// KYTY_PKG_DECODE_THREADS clamped to [1, 32] when set, otherwise
+	// min(hardware_concurrency, 4); never zero.
 	static unsigned DefaultDecodeConcurrency() noexcept;
 
 	// Returns the decoded block for `key`, invoking `decode` at most once for
