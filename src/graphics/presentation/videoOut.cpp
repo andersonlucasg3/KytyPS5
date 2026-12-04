@@ -28,8 +28,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <fmt/format.h>
 #include <list>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -203,10 +206,37 @@ struct VideoOutConfig {
 	std::array<uint64_t, VIDEO_OUT_BUFFER_NUM_MAX> labels {};
 };
 
+// [FLIP] diagnostics are on unless KYTY_FLIP_STATS is "0", like the [DRAW] line.
+[[nodiscard]] bool FlipStatsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_FLIP_STATS");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
+// Snapshot of the flip queues, taken under FlipQueue::m_mutex and formatted after it is released.
+struct FlipQueueState {
+	size_t requests     = 0;
+	size_t cpu_requests = 0;
+	size_t cancelled    = 0;
+	size_t reserved     = 0;
+	size_t ready        = 0;
+	size_t presenting   = 0;
+	size_t owners       = 0;
+	size_t slaves       = 0;
+};
+
 class FlipQueue {
 public:
-	FlipQueue(Graphics::Presenter& presenter, uint32_t width, uint32_t height)
-	    : m_presenter(presenter), m_width(width), m_height(height) {}
+	FlipQueue(Graphics::Presenter& presenter, uint32_t width, uint32_t height,
+	          VideoOutConfig* ports, uint32_t port_count)
+	    : m_presenter(presenter), m_width(width), m_height(height), m_ports(ports),
+	      m_port_count(port_count) {
+		if (FlipStatsEnabled()) {
+			m_stats_thread = std::jthread([this](std::stop_token token) { StatsThread(token); });
+		}
+	}
 	~FlipQueue();
 	KYTY_CLASS_NO_COPY(FlipQueue);
 
@@ -237,9 +267,35 @@ private:
 		bool                        premultiplied_alpha;
 	};
 
+	[[nodiscard]] FlipQueueState SnapshotLocked() const {
+		FlipQueueState state;
+		state.requests     = m_requests.size();
+		state.cpu_requests = m_cpu_requests.size();
+		state.cancelled    = m_cancelled_requests.size();
+		for (const auto& request: m_requests) {
+			switch (request.state) {
+				case RequestState::Reserved: state.reserved++; break;
+				case RequestState::Ready: state.ready++; break;
+				case RequestState::Presenting: state.presenting++; break;
+			}
+			if (request.group == request.id) {
+				state.owners++;
+			} else {
+				state.slaves++;
+			}
+		}
+		return state;
+	}
+
+	void LogStats();
+	void StatsThread(std::stop_token token);
+
 	Graphics::Presenter& m_presenter;
 	const uint32_t       m_width;
 	const uint32_t       m_height;
+	VideoOutConfig*      m_ports;
+	const uint32_t       m_port_count;
+	std::jthread         m_stats_thread;
 	Common::Mutex        m_mutex;
 	Common::CondVar      m_submit_slot_cond_var;
 	Common::CondVar      m_done_cond_var;
@@ -258,7 +314,7 @@ public:
 
 	Impl(uint32_t width, uint32_t height, Graphics::Presenter& presenter)
 	    : width(width), height(height), m_renderer(presenter.Renderer()), m_presenter(presenter),
-	      m_flip_queue(presenter, width, height) {
+	      m_flip_queue(presenter, width, height, m_video_out_ctx, VIDEO_OUT_NUM_MAX) {
 		EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 		m_present_thread = std::jthread([this](std::stop_token token) { PresentThread(token); });
 	}
@@ -491,6 +547,148 @@ static bool IsFlipDueLocked(const VideoOutConfig& cfg) {
 
 	return interval <= 1 || cfg.vblank_status.count - cfg.flip_vblank >= interval;
 }
+
+namespace {
+
+// A [FLIP] line every five seconds, plus a rate-limited line for each reason Flip() fails, so a
+// stuck flip shows whether it was never reserved, prepared or completed, or is Ready but not due.
+enum class FlipMiss : size_t {
+	NoRequest,  // m_requests is empty: no flip was submitted.
+	NoOwner,    // requests exist but none has r.group == r.id, so no group can be presented.
+	NotReady,   // a member of the owner group never reached Ready.
+	Generation, // the port was closed or reopened after the request was reserved.
+	NotDue,     // flip_rate + 1 vblanks have not passed since the last flip.
+	Count
+};
+
+enum class FlipSum : size_t {
+	ReserveCpu,
+	ReserveGpu,
+	Prepare,
+	PrepareDone,
+	PrepareCancel,
+	PrepareMissing,
+	Complete,
+	CompleteDrop,
+	Attempts,
+	Presented,
+	Canceled,
+	Count
+};
+
+using FlipClock = std::chrono::steady_clock;
+
+constexpr auto     FlipLogInterval  = std::chrono::seconds {5};
+constexpr auto     FlipLogSlice     = std::chrono::milliseconds {100};
+constexpr int64_t  FlipLogSlices    = FlipLogInterval / FlipLogSlice;
+constexpr uint64_t FlipMissLogGapNs = 10'000'000'000; // 10 s.
+
+struct FlipStats {
+	std::atomic<uint64_t> sums[static_cast<size_t>(FlipSum::Count)] {};
+	std::atomic<uint64_t> misses[static_cast<size_t>(FlipMiss::Count)] {};
+	// Only the stats thread touches this one.
+	FlipClock::time_point last_log = FlipClock::now();
+	// Every thread calls Flip(), so the miss rate limit is atomic.
+	std::atomic<uint64_t> last_miss_ns {0};
+};
+
+FlipStats& GetFlipStats() {
+	// Leaked on purpose: the present thread keeps recording while exit runs static destructors.
+	static FlipStats* stats = new FlipStats;
+	return *stats;
+}
+
+[[nodiscard]] uint64_t FlipNowNs() {
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(FlipClock::now().time_since_epoch())
+	        .count());
+}
+
+void FlipAdd(FlipSum sum, uint64_t value = 1) noexcept {
+	if (!FlipStatsEnabled()) {
+		return;
+	}
+	GetFlipStats().sums[static_cast<size_t>(sum)].fetch_add(value, std::memory_order_relaxed);
+}
+
+[[nodiscard]] const char* FlipMissName(FlipMiss miss) {
+	switch (miss) {
+		case FlipMiss::NoRequest: return "no_request";
+		case FlipMiss::NoOwner: return "no_owner";
+		case FlipMiss::NotReady: return "not_ready";
+		case FlipMiss::Generation: return "generation";
+		case FlipMiss::NotDue: return "not_due";
+		case FlipMiss::Count: break;
+	}
+	return "unknown";
+}
+
+struct FlipPortStatus {
+	int      bus         = -1;
+	bool     opened      = false;
+	uint64_t count       = 0;
+	int      pending     = 0;
+	int      gc_queue    = 0;
+	int      current     = -1;
+	uint64_t vblank      = 0;
+	uint64_t flip_vblank = 0;
+	int      flip_rate   = 0;
+	bool     due         = false;
+};
+
+FlipPortStatus ReadFlipPortStatus(VideoOutConfig& cfg) {
+	Common::LockGuard lock(cfg.mutex);
+	FlipPortStatus    status;
+	status.bus         = cfg.bus;
+	status.opened      = cfg.opened;
+	status.count       = cfg.flip_status.count;
+	status.pending     = cfg.flip_status.flipPendingNum;
+	status.gc_queue    = cfg.flip_status.gcQueueNum;
+	status.current     = cfg.flip_status.currentBuffer;
+	status.vblank      = cfg.vblank_status.count;
+	status.flip_vblank = cfg.flip_vblank;
+	status.flip_rate   = cfg.flip_rate;
+	status.due         = IsFlipDueLocked(cfg);
+	return status;
+}
+
+// Called with no FlipQueue lock held: it takes the port lock and prints, which must stay off the
+// queue lock.
+void ReportFlipMiss(FlipMiss miss, const FlipQueueState& state, VideoOutConfig* port,
+                    uint64_t group) {
+	if (!FlipStatsEnabled()) {
+		return;
+	}
+	auto& stats = GetFlipStats();
+	stats.misses[static_cast<size_t>(miss)].fetch_add(1, std::memory_order_relaxed);
+
+	const auto now  = FlipNowNs();
+	auto       last = stats.last_miss_ns.load(std::memory_order_relaxed);
+	if (last != 0 && now - last < FlipMissLogGapNs) {
+		return;
+	}
+	if (!stats.last_miss_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+		return;
+	}
+
+	std::string port_text = "port=none";
+	if (port != nullptr) {
+		const auto status = ReadFlipPortStatus(*port);
+		port_text         = fmt::format(
+		    "port bus={} count={} pending={} gc={} cur={} vblank={} flip_vblank={} flip_rate={} "
+		    "due={}",
+		    status.bus, status.count, status.pending, status.gc_queue, status.current,
+		    status.vblank, status.flip_vblank, status.flip_rate, status.due);
+	}
+	const auto line = fmt::format(
+	    "[FLIP] miss reason={} group={} | queue req={} cpu={} canceled={} states reserved={} "
+	    "ready={} presenting={} owners={} slaves={} | {}",
+	    FlipMissName(miss), group, state.requests, state.cpu_requests, state.cancelled,
+	    state.reserved, state.ready, state.presenting, state.owners, state.slaves, port_text);
+	LOGF("%s\n", line.c_str());
+}
+
+} // namespace
 
 static bool IsValidBufferIndex(int index) {
 	return index >= VIDEO_OUT_BUFFER_INDEX_BLACK && index < VIDEO_OUT_BUFFER_NUM_MAX;
@@ -861,6 +1059,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 				}
 				cfg.flip_status.flipPendingNum--;
 				cfg.flip_status.gcQueueNum -= it->source == FlipRequestSource::GpuEop;
+				FlipAdd(FlipSum::Canceled);
 				if (it->state == RequestState::Ready) {
 					m_presenter.Discard(*it->frame);
 					it = queue->erase(it);
@@ -901,6 +1100,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 
 	pending.push_back(r);
 	request_id = r.id;
+	FlipAdd(source == FlipRequestSource::GpuEop ? FlipSum::ReserveGpu : FlipSum::ReserveCpu);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::FlipsRequested);
 
 	cfg.flip_status.flipPendingNum++;
@@ -913,6 +1113,11 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 }
 
 FlipQueue::~FlipQueue() {
+	// Join the stats thread before the queues go away; it reads them every five seconds.
+	if (m_stats_thread.joinable()) {
+		m_stats_thread.request_stop();
+		m_stats_thread.join();
+	}
 	for (auto* queue: {&m_requests, &m_cpu_requests, &m_cancelled_requests}) {
 		for (auto& request: *queue) {
 			if (request.frame != nullptr) {
@@ -939,11 +1144,13 @@ void FlipQueue::Cancel(VideoOutConfig& cfg) {
 			if (it->state == RequestState::Reserved) {
 				auto cancelled = it++;
 				m_cancelled_requests.splice(m_cancelled_requests.end(), *queue, cancelled);
+				FlipAdd(FlipSum::Canceled);
 				continue;
 			}
 			if (it->frame != nullptr) {
 				frames.push_back(it->frame);
 			}
+			FlipAdd(FlipSum::Canceled);
 			it = queue->erase(it);
 		}
 	}
@@ -959,6 +1166,7 @@ void FlipQueue::Cancel(VideoOutConfig& cfg) {
 }
 
 void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
+	FlipAdd(FlipSum::Prepare);
 	VideoOutConfig* cfg        = nullptr;
 	uint64_t        generation = 0;
 	int             index      = 0;
@@ -970,6 +1178,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 			auto pending = std::find_if(m_cpu_requests.begin(), m_cpu_requests.end(),
 			                            [request_id](const auto& r) { return r.id == request_id; });
 			if (pending == m_cpu_requests.end()) {
+				FlipAdd(FlipSum::PrepareMissing);
 				return; // Cancelled before recording; Complete releases it.
 			}
 			request = m_requests.insert(m_requests.end(), *pending);
@@ -1013,6 +1222,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		if (request != m_requests.end()) {
 			m_cancelled_requests.splice(m_cancelled_requests.end(), m_requests, request);
 		}
+		FlipAdd(FlipSum::PrepareCancel);
 		return;
 	}
 	Graphics::Presenter::Frame* frame = nullptr;
@@ -1035,6 +1245,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	}
 	prepared->frame               = frame;
 	prepared->premultiplied_alpha = premultiplied_alpha;
+	FlipAdd(FlipSum::PrepareDone);
 }
 
 void FlipQueue::Complete(uint64_t request_id) {
@@ -1043,6 +1254,7 @@ void FlipQueue::Complete(uint64_t request_id) {
 	                            [request_id](const auto& r) { return r.id == request_id; });
 	if (request != m_requests.end()) {
 		request->state = RequestState::Ready;
+		FlipAdd(FlipSum::Complete);
 		m_mutex.Unlock();
 		return;
 	}
@@ -1050,6 +1262,7 @@ void FlipQueue::Complete(uint64_t request_id) {
 	                               [request_id](const auto& r) { return r.id == request_id; });
 	auto* frame     = cancelled->frame;
 	m_cancelled_requests.erase(cancelled);
+	FlipAdd(FlipSum::CompleteDrop);
 	m_done_cond_var.SignalAll();
 	m_mutex.Unlock();
 	if (frame != nullptr) {
@@ -1083,23 +1296,94 @@ void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
 	}
 }
 
+void FlipQueue::LogStats() {
+	FlipQueueState state;
+	{
+		Common::LockGuard lock(m_mutex);
+		state = SnapshotLocked();
+	}
+
+	// Port locks are taken one at a time, after the queue lock is gone, so the logger never nests
+	// them and never holds the queue lock while formatting or printing.
+	std::string ports;
+	for (uint32_t handle = 1; handle < m_port_count; handle++) {
+		const auto status = ReadFlipPortStatus(m_ports[handle]);
+		if (!status.opened) {
+			continue;
+		}
+		ports += fmt::format(" [{}] bus={} count={} pending={} gc={} cur={} vblank={} due={}",
+		                     handle, status.bus, status.count, status.pending, status.gc_queue,
+		                     status.current, status.vblank, status.due);
+	}
+	if (ports.empty()) {
+		ports = " none";
+	}
+
+	auto&      stats = GetFlipStats();
+	const auto now   = FlipClock::now();
+	const auto dt    = std::chrono::duration<double>(now - stats.last_log).count();
+	stats.last_log   = now;
+	const auto total = [](FlipSum sum) {
+		return GetFlipStats().sums[static_cast<size_t>(sum)].load(std::memory_order_relaxed);
+	};
+	const auto miss = [](FlipMiss value) {
+		return GetFlipStats().misses[static_cast<size_t>(value)].load(std::memory_order_relaxed);
+	};
+	const auto line = fmt::format(
+	    "[FLIP] dt={:.2f}s reserve cpu={} gpu={} | prep={} done={} cancel={} missing={} | "
+	    "complete={} drop={} | attempts={} presented={} | canceled={} | queue req={} cpu={} "
+	    "canceled={} states reserved={} ready={} presenting={} owners={} slaves={} | miss "
+	    "no_request={} no_owner={} not_ready={} generation={} not_due={} | ports{}",
+	    dt, total(FlipSum::ReserveCpu), total(FlipSum::ReserveGpu), total(FlipSum::Prepare),
+	    total(FlipSum::PrepareDone), total(FlipSum::PrepareCancel),
+	    total(FlipSum::PrepareMissing), total(FlipSum::Complete), total(FlipSum::CompleteDrop),
+	    total(FlipSum::Attempts), total(FlipSum::Presented), total(FlipSum::Canceled),
+	    state.requests, state.cpu_requests, state.cancelled, state.reserved, state.ready,
+	    state.presenting, state.owners, state.slaves, miss(FlipMiss::NoRequest),
+	    miss(FlipMiss::NoOwner), miss(FlipMiss::NotReady), miss(FlipMiss::Generation),
+	    miss(FlipMiss::NotDue), ports);
+	LOGF("%s\n", line.c_str());
+}
+
+void FlipQueue::StatsThread(std::stop_token token) {
+	// Sleep in slices so shutdown does not wait for a whole interval; the stop token is checked
+	// between them.
+	while (!token.stop_requested()) {
+		for (int64_t i = 0; i < FlipLogSlices && !token.stop_requested(); i++) {
+			std::this_thread::sleep_for(FlipLogSlice);
+		}
+		if (token.stop_requested()) {
+			break;
+		}
+		LogStats();
+	}
+}
+
 bool FlipQueue::Flip() {
 	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
+	FlipAdd(FlipSum::Attempts);
 
+	FlipQueueState state;
 	m_mutex.Lock();
 	const auto owner = std::find_if(m_requests.begin(), m_requests.end(),
 	                               [](const auto& r) { return r.group == r.id; });
 	if (owner == m_requests.end()) {
+		const bool empty = m_requests.empty();
+		state            = SnapshotLocked();
 		m_mutex.Unlock();
+		ReportFlipMiss(empty ? FlipMiss::NoRequest : FlipMiss::NoOwner, state, nullptr, 0);
 		return false;
 	}
-	const uint64_t group = owner->id;
+	const uint64_t        group      = owner->id;
+	VideoOutConfig* const owner_port = owner->cfg;
 	if (std::any_of(m_cpu_requests.begin(), m_cpu_requests.end(),
 	                [group](const auto& r) { return r.group == group; }) ||
 	    std::any_of(m_requests.begin(), m_requests.end(), [group](const auto& r) {
 		    return r.group == group && r.state != RequestState::Ready;
 	    })) {
+		state = SnapshotLocked();
 		m_mutex.Unlock();
+		ReportFlipMiss(FlipMiss::NotReady, state, owner_port, group);
 		return false;
 	}
 	std::array<Request, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> requests {};
@@ -1118,16 +1402,20 @@ bool FlipQueue::Flip() {
 	// stay valid.
 	std::sort(requests.begin(), requests.begin() + count,
 	          [](const auto& a, const auto& b) { return a.cfg->bus < b.cfg->bus; });
-	bool due = true;
+	bool due            = true;
+	bool generation_bad = false;
 	std::array<Graphics::Presenter::Layer, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> layers {};
 	size_t                      layer_count = 0;
 	Graphics::Presenter::Frame* hidden      = nullptr; // The main port behind the headset image.
 	for (size_t i = 0; i < count; i++) {
 		auto&             r = requests[i];
 		Common::LockGuard lock(r.cfg->mutex);
-		due &= r.cfg->generation == r.generation;
-		if (r.id == group) {
-			due &= IsFlipDueLocked(*r.cfg);
+		if (r.cfg->generation != r.generation) {
+			generation_bad = true;
+			due            = false;
+		}
+		if (r.id == group && !IsFlipDueLocked(*r.cfg)) {
+			due = false;
 		}
 		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
 		    g_headset_mirror.load(std::memory_order_relaxed)) {
@@ -1139,6 +1427,7 @@ bool FlipQueue::Flip() {
 		}
 	}
 	if (due) {
+		FlipAdd(FlipSum::Presented);
 		if (hidden != nullptr) {
 			m_presenter.Discard(*hidden);
 		}
@@ -1176,6 +1465,9 @@ bool FlipQueue::Flip() {
 		TriggerVideoOutEvents(*r.cfg, VideoOutEventKind::Flip, reinterpret_cast<void*>(r.flip_arg));
 		it = m_requests.erase(it);
 	}
+	if (!due) {
+		state = SnapshotLocked();
+	}
 	m_done_cond_var.SignalAll();
 	m_submit_slot_cond_var.SignalAll();
 	m_mutex.Unlock();
@@ -1188,6 +1480,9 @@ bool FlipQueue::Flip() {
 		    Config::GetPrintfDirection() != Config::LogDirection::Silent) {
 			LOGF("Flip done: %d\n", requests[0].index);
 		}
+	} else {
+		ReportFlipMiss(generation_bad ? FlipMiss::Generation : FlipMiss::NotDue, state,
+		               owner_port, group);
 	}
 	return due;
 }
