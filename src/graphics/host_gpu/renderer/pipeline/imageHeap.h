@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -129,6 +130,10 @@ private:
 	uint32_t Allocate();
 	void     Resize(Memory& memory, uint64_t base, uint64_t size);
 	void     WriteDescriptors();
+	// Periodic [IMGHEAP] line, at the suspend point: the table count is copied under m_mutex and
+	// the line is formatted after it is released.
+	static bool StatsEnabledFromEnv();
+	void        LogStats(size_t memories);
 
 	RenderContext&                       m_context;
 	PageManager&                         m_page_manager;
@@ -137,6 +142,11 @@ private:
 	std::vector<View*>                   m_active; // Acquired since the last commit.
 	uint64_t                             m_draw         = 1;
 	uint64_t                             m_suspend_draw = 0; // m_draw at the last suspend point.
+	// [IMGHEAP] line state: the env switch, when the line last ran, and the recycling totals.
+	bool                                  m_stats_enabled = StatsEnabledFromEnv();
+	std::chrono::steady_clock::time_point m_stats_last    = std::chrono::steady_clock::now();
+	uint64_t                              m_free_recycled = 0; // Allocate calls served by m_free.
+	uint64_t                              m_gc_drops      = 0; // Memories dropped by the GC.
 	std::vector<Element>                              m_elements;
 	std::unordered_map<Key, uint32_t, KeyHash>        m_index;
 	std::vector<uint32_t>                             m_free;

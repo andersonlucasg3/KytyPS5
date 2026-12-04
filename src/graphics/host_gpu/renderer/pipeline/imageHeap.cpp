@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
@@ -14,6 +15,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <fmt/format.h>
 #include <iterator>
 #include <xxhash.h>
 
@@ -26,6 +31,9 @@ namespace IR = ShaderRecompiler::IR;
 constexpr uint64_t MinTableBytes        = 64ull * 1024ull;
 constexpr uint32_t LargeTableIdleFrames = 32;
 constexpr uint32_t ElementMask          = (1u << IR::ImageHeapKindShift) - 1u;
+
+// Spacing of the [IMGHEAP] line, which runs at a suspend point and formats with no lock held.
+constexpr auto StatsInterval = std::chrono::seconds {5};
 
 template <typename Pred, typename Fn>
 void ForEachRun(size_t begin, size_t end, Pred&& pred, Fn&& fn) {
@@ -444,6 +452,9 @@ ImageId ImageHeap::CurrentImage(const Image::HeapChange& change) {
 
 uint32_t ImageHeap::Allocate() {
 	auto& scheduler = m_context.GetCommandScheduler();
+	// A commit may not have run since the last release, so drain m_released into m_retired before
+	// deciding whether the array must grow.
+	if (m_free.empty() && !m_released.empty()) Retire();
 	while (!m_retired.empty() && scheduler.IsFree(m_retired.front().first)) {
 		m_free.push_back(m_retired.front().second);
 		m_retired.pop_front();
@@ -457,6 +468,7 @@ uint32_t ImageHeap::Allocate() {
 	}
 	const auto index = m_free.back();
 	m_free.pop_back();
+	++m_free_recycled;
 	m_elements[index] = {};
 	return index;
 }
@@ -661,16 +673,69 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 }
 
 void ImageHeap::RunGarbageCollector() {
-	std::scoped_lock lock {m_mutex};
-	std::erase_if(m_memories, [&](const std::unique_ptr<Memory>& memory) {
-		memory->idle = memory->draw > m_suspend_draw ? 0u : memory->idle + 1u;
-		if (memory->idle < (memory->size < MinTableBytes ? 1u : LargeTableIdleFrames)) {
-			return false;
+	size_t memories = 0;
+	{
+		std::scoped_lock lock {m_mutex};
+		std::erase_if(m_memories, [&](const std::unique_ptr<Memory>& memory) {
+			memory->idle = memory->draw > m_suspend_draw ? 0u : memory->idle + 1u;
+			if (memory->idle < (memory->size < MinTableBytes ? 1u : LargeTableIdleFrames)) {
+				return false;
+			}
+			Drop(*memory);
+			++m_gc_drops;
+			return true;
+		});
+		m_suspend_draw = m_draw;
+		memories       = m_memories.size();
+	}
+	// A frame that commits no view retires nothing, so released elements would stay unrecycled
+	// until one does. Retire at every suspend point, with the memory lock released.
+	Retire();
+	LogStats(memories);
+}
+
+bool ImageHeap::StatsEnabledFromEnv() {
+	// On unless the variable is "0", like the [DRAW] line.
+	const char* value = std::getenv("KYTY_IMAGE_HEAP_STATS");
+	return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+// The heap state this reads is touched only by the thread that reaches the suspend point; m_mutex
+// guards m_memories, whose size the caller copies. The lock is released before the line formats.
+void ImageHeap::LogStats(size_t memories) {
+	if (!m_stats_enabled) return;
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_stats_last < StatsInterval) return;
+	const auto dt = std::chrono::duration<double>(now - m_stats_last).count();
+	m_stats_last  = now;
+	// Element 0 is the null image; a stale or buried element is one no view may keep selecting.
+	uint64_t refs   = 0;
+	size_t   used   = 0;
+	size_t   live   = 0;
+	size_t   stale  = 0;
+	size_t   buried = 0;
+	for (size_t index = 1; index < m_elements.size(); ++index) {
+		const auto& element = m_elements[index];
+		refs += element.refs;
+		if (element.refs != 0u) ++used;
+		switch (element.state) {
+			case State::Live: ++live; break;
+			case State::Stale: ++stale; break;
+			case State::Buried: ++buried; break;
 		}
-		Drop(*memory);
-		return true;
-	});
-	m_suspend_draw = m_draw;
+	}
+	auto&      scheduler = m_context.GetCommandScheduler();
+	const auto line      = fmt::format(
+	    "[IMGHEAP] dt={:.2f}s elements={} free={} retired={} memories={} active_views={} "
+	    "released={} pending={} held={} dcc={} draw={} suspend_draw={} gc_drops={} capacity={} | "
+	    "retired_front_tick={} tick={} gpu_tick={} free_recycled={} | refs={} used={} live={} "
+	    "stale={} buried={}",
+	    dt, m_elements.size(), m_free.size(), m_retired.size(), memories, m_active.size(),
+	    m_released.size(), m_pending.size(), m_held.size(), m_dcc.size(), m_draw, m_suspend_draw,
+	    m_gc_drops, IR::ImageHeapCapacity, m_retired.empty() ? 0u : m_retired.front().first,
+	    scheduler.CurrentTick(), scheduler.GetMasterSemaphore().KnownGpuTick(), m_free_recycled,
+	    refs, used, live, stale, buried);
+	LOGF("%s\n", line.c_str());
 }
 
 void ImageHeap::Drop(Memory& memory) {
