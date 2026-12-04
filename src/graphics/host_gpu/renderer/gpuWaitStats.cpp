@@ -41,6 +41,18 @@ enum class Sum : size_t {
 	SemaphoreCalls,
 	SemaphoreWaits,
 	SemaphoreWaitNs,
+	Submit,
+	SubmitNs,
+	SubmitLock,
+	SubmitLockNs,
+	PresentLock,
+	PresentLockNs,
+	SyncBounceCalls,
+	SyncBounceBlocked,
+	SyncBounceNs,
+	CommandBuffers,
+	CommandBufferDwords,
+	BlockedPolls,
 	Count
 };
 
@@ -52,6 +64,10 @@ enum class Peak : size_t {
 	CommandWaitNs,
 	WaitPriorityNs,
 	SemaphoreWaitNs,
+	SubmitNs,
+	SubmitLockNs,
+	PresentLockNs,
+	SyncBounceNs,
 	Count
 };
 
@@ -125,6 +141,18 @@ void LogStats(Stats& stats) {
 	const auto semaphore_calls   = delta(Sum::SemaphoreCalls);
 	const auto semaphore_waits   = delta(Sum::SemaphoreWaits);
 	const auto semaphore_ns      = delta(Sum::SemaphoreWaitNs);
+	const auto submit            = delta(Sum::Submit);
+	const auto submit_ns         = delta(Sum::SubmitNs);
+	const auto submit_lock       = delta(Sum::SubmitLock);
+	const auto submit_lock_ns    = delta(Sum::SubmitLockNs);
+	const auto present_lock      = delta(Sum::PresentLock);
+	const auto present_lock_ns   = delta(Sum::PresentLockNs);
+	const auto bounce_calls      = delta(Sum::SyncBounceCalls);
+	const auto bounce_blocked    = delta(Sum::SyncBounceBlocked);
+	const auto bounce_ns         = delta(Sum::SyncBounceNs);
+	const auto command_buffers   = delta(Sum::CommandBuffers);
+	const auto command_dwords    = delta(Sum::CommandBufferDwords);
+	const auto blocked_polls     = delta(Sum::BlockedPolls);
 
 	const auto line = fmt::format(
 	    "[WAITS] dt={:.2f}s submits={} ({:.1f}/s) | unmap_calls={} ({:.1f}/s) unmap_finish={} "
@@ -132,7 +160,10 @@ void LogStats(Stats& stats) {
 	    "unmap_finish_ms avg={:.2f} max={:.2f} unmap_waitop_ms avg={:.2f} max={:.2f} reasons "
 	    "buffer={} texture={} priority={} | cs_finish={} ({:.1f}/s) ms avg={:.2f} max={:.2f} | "
 	    "cs_wait={} ({:.1f}/s) ms avg={:.2f} max={:.2f} | waitop={} ({:.1f}/s) ms avg={:.2f} "
-	    "max={:.2f} | sem_wait={} ({:.1f}/s) blocked={} ({:.1f}/s) ms avg={:.2f} max={:.2f}",
+	    "max={:.2f} | sem_wait={} ({:.1f}/s) blocked={} ({:.1f}/s) ms avg={:.2f} max={:.2f} | "
+	    "submit={} ({:.1f}/s) ms avg={:.2f} max={:.2f} lock_ms avg={:.2f} max={:.2f} | "
+	    "present_lock={} ms avg={:.2f} max={:.2f} | bounce={} ({:.1f}/s) blocked={} ({:.1f}/s) "
+	    "ms avg={:.2f} max={:.2f} | dcb={} dw avg={:.0f} | blocked_polls={} ({:.1f}/s)",
 	    dt, submits, rate(submits), unmap_calls, rate(unmap_calls), unmap_finish,
 	    rate(unmap_finish), unmap_ranges, mib(unmap_bytes), finish_ranges, mib(finish_bytes),
 	    avg_ms(finish_ns, unmap_finish), Ms(peak(Peak::UnmapFinishNs)),
@@ -143,7 +174,16 @@ void LogStats(Stats& stats) {
 	    wait_priority, rate(wait_priority), avg_ms(wait_priority_ns, wait_priority),
 	    Ms(peak(Peak::WaitPriorityNs)), semaphore_calls, rate(semaphore_calls), semaphore_waits,
 	    rate(semaphore_waits), avg_ms(semaphore_ns, semaphore_waits),
-	    Ms(peak(Peak::SemaphoreWaitNs)));
+	    Ms(peak(Peak::SemaphoreWaitNs)), submit, rate(submit), avg_ms(submit_ns, submit),
+	    Ms(peak(Peak::SubmitNs)), avg_ms(submit_lock_ns, submit_lock),
+	    Ms(peak(Peak::SubmitLockNs)), present_lock, avg_ms(present_lock_ns, present_lock),
+	    Ms(peak(Peak::PresentLockNs)), bounce_calls, rate(bounce_calls), bounce_blocked,
+	    rate(bounce_blocked), avg_ms(bounce_ns, bounce_blocked), Ms(peak(Peak::SyncBounceNs)),
+	    command_buffers,
+	    command_buffers == 0 ? 0.0
+	                         : static_cast<double>(command_dwords) /
+	                               static_cast<double>(command_buffers),
+	    blocked_polls, rate(blocked_polls));
 	LOGF("%s\n", line.c_str());
 }
 
@@ -234,7 +274,43 @@ void NotePoint(Point point, uint64_t ns) {
 			Add(stats, Sum::WaitPriorityNs, ns);
 			Raise(stats, Peak::WaitPriorityNs, ns);
 			break;
+		case Point::Submit:
+			Add(stats, Sum::Submit);
+			Add(stats, Sum::SubmitNs, ns);
+			Raise(stats, Peak::SubmitNs, ns);
+			break;
+		case Point::SubmitLock:
+			Add(stats, Sum::SubmitLock);
+			Add(stats, Sum::SubmitLockNs, ns);
+			Raise(stats, Peak::SubmitLockNs, ns);
+			break;
+		case Point::PresentLock:
+			Add(stats, Sum::PresentLock);
+			Add(stats, Sum::PresentLockNs, ns);
+			Raise(stats, Peak::PresentLockNs, ns);
+			break;
 	}
+}
+
+void NoteSyncBounceCall() {
+	Add(Get(), Sum::SyncBounceCalls);
+}
+
+void NoteSyncBounceBlocked(uint64_t ns) {
+	auto& stats = Get();
+	Add(stats, Sum::SyncBounceBlocked);
+	Add(stats, Sum::SyncBounceNs, ns);
+	Raise(stats, Peak::SyncBounceNs, ns);
+}
+
+void NoteCommandBuffer(uint64_t dwords) {
+	auto& stats = Get();
+	Add(stats, Sum::CommandBuffers);
+	Add(stats, Sum::CommandBufferDwords, dwords);
+}
+
+void NoteBlockedPoll() {
+	Add(Get(), Sum::BlockedPolls);
 }
 
 } // namespace Libs::Graphics::GpuWaitStats

@@ -458,11 +458,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
 
-	// KYTY_ASYNC_SHADER_COMPILE: a graphics stage the cache does not hold is translated by a
-	// worker, and this draw is skipped until a later frame takes the result. The translation only
-	// needs the stage's static state, so the worker sees a copy of it; compiling the module and
-	// materializing this draw's resources stay here. A stage with GPU-selected calls (compute
-	// only) re-translates the render thread's linked source, so it always stays on this thread.
+	// A graphics stage the cache does not hold is translated by a worker, and this draw is skipped
+	// until a later frame takes the result. The translation only needs the stage's static state, so
+	// the worker sees a copy of it; compiling the module and materializing this draw's resources
+	// stay here. A stage with GPU-selected calls (compute only) re-translates the render thread's
+	// linked source, so it always stays on this thread.
 	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		const bool inline_translation =
 		    entry != m_program_cache.end() && entry->second.call_source != nullptr;

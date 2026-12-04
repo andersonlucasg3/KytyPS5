@@ -25,8 +25,10 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <memory>
@@ -368,6 +370,16 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 	out_queue_family = best_queue_family;
 }
 
+// KYTY_PRESENT_QUEUE: create a second queue of the present family for vkQueuePresentKHR. Read
+// once; off unless set to a nonzero value.
+[[nodiscard]] bool PresentQueueRequested() {
+	static const bool requested = [] {
+		const char* value = std::getenv("KYTY_PRESENT_QUEUE");
+		return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+	}();
+	return requested;
+}
+
 static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
                                      std::vector<const char*> device_extensions) {
 	const auto physical_device = graphics.physical_device;
@@ -631,9 +643,18 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     robustness2.robustImageAccess2 == VK_TRUE ? "true" : "false",
 	     graphics.robust_buffer_access_enabled ? "robustBufferAccess2" : "shader checks");
 
-	const float                     queue_priority = 1.0f;
+	// A second queue of the present family lets the present thread block in vkQueuePresentKHR
+	// without holding the mutex the GPU thread submits under. Opt-in so it can be A/B'd.
+	const auto family_queue_count =
+	    physical_device.getQueueFamilyProperties()[queue_family].queueCount;
+	const auto                  queue_count = PresentQueueRequested() && family_queue_count >= 2
+	                                              ? 2u
+	                                              : 1u;
+	const std::array<float, 2>  queue_priorities {1.0f, 1.0f};
 	const vk::DeviceQueueCreateInfo queue_create_info {
-	    .queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = &queue_priority};
+	    .queueFamilyIndex = queue_family,
+	    .queueCount       = queue_count,
+	    .pQueuePriorities = queue_priorities.data()};
 	const auto                 extension_count = static_cast<uint32_t>(device_extensions.size());
 	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = 1,
 	                                        .pQueueCreateInfos       = &queue_create_info,
@@ -708,6 +729,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	vk::Device device = nullptr;
 	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),
 	                     "vkCreateDevice");
+	if (queue_count == 2) {
+		device.getQueue(queue_family, 1, &graphics.present_queue);
+		EXIT_IF(graphics.present_queue == nullptr);
+		LOGF("Present queue: dedicated (queue 1 of family %u)\n", queue_family);
+	}
 	return device;
 }
 

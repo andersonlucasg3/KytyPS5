@@ -17,15 +17,16 @@
 #include <variant>
 #include <vector>
 
-// KYTY_ASYNC_SHADER_COMPILE: the translation of a graphics stage the cache does not hold is made
-// on worker threads, and the draw that needs it is skipped until a later frame finds it ready.
+// The translation of a graphics stage the cache does not hold is made on worker threads, and the
+// draw that needs it is skipped until a later frame finds it ready.
 // Only the frontend translation and the resource-plan extraction leave the render thread: the
 // worker reads nothing but its own copy of the stage inputs. Compiling the module, materializing
 // resources and touching the caches stay on the render thread, which applies the finished
 // translations in PumpAsync. (Adapted from the --async-shader-compile design of upstream PR #2119.)
 namespace Libs::Graphics {
 
-// Off unless KYTY_ASYNC_SHADER_COMPILE is set to a nonzero value. Read once.
+// On by default: a shader miss must not stall the render thread. KYTY_ASYNC_SHADER_COMPILE=0
+// turns it off. Read once.
 [[nodiscard]] bool AsyncShaderCompileEnabled();
 // 2..4, from the host's processor count.
 [[nodiscard]] uint32_t AsyncShaderWorkerCount();

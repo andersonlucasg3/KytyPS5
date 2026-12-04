@@ -13,6 +13,9 @@ enum class Point {
 	CommandFinish,          // CommandScheduler::Finish
 	CommandWait,            // CommandScheduler::Wait
 	WaitPriorityOperations, // CommandScheduler::WaitPriorityOperations
+	Submit,                 // CommandScheduler::Submit, whole call
+	SubmitLock,             // CommandScheduler::Submit, with the queue mutex held
+	PresentLock,            // Swapchain::Present, with the queue mutex held
 };
 
 void NoteSubmit();
@@ -24,6 +27,14 @@ void NoteUnmapFinish(uint64_t ranges, uint64_t bytes, bool buffer, bool texture,
 void NoteSemaphoreWaitCall();
 void NoteSemaphoreBlocked(uint64_t ns);
 void NotePoint(Point point, uint64_t ns);
+
+// Guest-thread requests that run on the GPU thread and block the caller until it does.
+void NoteSyncBounceCall();
+void NoteSyncBounceBlocked(uint64_t ns);
+// Guest command buffer handed to the GPU thread, counted in dwords.
+void NoteCommandBuffer(uint64_t dwords);
+// The GPU thread found every queue front parked on a PM4 wait and went back to sleep.
+void NoteBlockedPoll();
 
 [[nodiscard]] uint64_t NowNs();
 

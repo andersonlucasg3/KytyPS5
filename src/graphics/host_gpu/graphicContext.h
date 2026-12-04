@@ -55,7 +55,10 @@ struct GraphicContext {
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
-
+	// A second queue of the same family, used by the present thread so a blocking FIFO present
+	// does not hold the mutex the GPU thread submits under. Null when the device has only one.
+	Common::Mutex                      present_queue_mutex;
+	vk::Queue                          present_queue = nullptr;
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
 	}

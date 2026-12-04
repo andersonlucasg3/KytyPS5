@@ -9,6 +9,7 @@
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/gpuWaitStats.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -911,8 +912,15 @@ Swapchain::Status Swapchain::Present() {
 
 	vk::Result result;
 	{
-		Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
-		result = m_window.graphic_ctx.queue.presentKHR(&present);
+		// A second queue of the same family lets a blocking FIFO present finish without holding
+		// the mutex the GPU thread submits under.
+		auto&      graphics  = m_window.graphic_ctx;
+		const bool dedicated = graphics.present_queue != nullptr;
+		auto&      mutex     = dedicated ? graphics.present_queue_mutex : graphics.queue_mutex;
+		const auto queue     = dedicated ? graphics.present_queue : graphics.queue;
+		Common::LockGuard              lock(mutex);
+		const GpuWaitStats::ScopedTimer present_lock(GpuWaitStats::Point::PresentLock);
+		result = queue.presentKHR(&present);
 	}
 	switch (result) {
 		case vk::Result::eSuccess: break;
