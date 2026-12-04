@@ -111,11 +111,16 @@ void Ps5OuterFile::ReadExactAt(void* data, uint64_t size, int64_t offset) const 
 		if (index < 0 || index >= static_cast<int64_t>(m_blocks.size())) {
 			PkgFail(PkgError::Corrupt, "Outer file block index is out of range.");
 		}
-		// Coalesce a run of consecutive blocks into one read.
-		int64_t run = 1;
-		while (index + run < static_cast<int64_t>(m_blocks.size()) &&
-		       m_blocks[static_cast<size_t>(index + run)] ==
-		           m_blocks[static_cast<size_t>(index)] + run) {
+		// Coalesce only the blocks this read needs: `run` beyond them never changes the
+		// bytes copied, and walking the rest of a multi-million-block file costs more
+		// than the read itself.
+		const int64_t neededBytes = within + static_cast<int64_t>(size - done);
+		int64_t       neededBlocks = (neededBytes + m_blockSize - 1) / m_blockSize;
+		const int64_t maxRun = std::min<int64_t>(neededBlocks,
+		                                        static_cast<int64_t>(m_blocks.size()) - index);
+		int64_t       run = 1;
+		while (run < maxRun && m_blocks[static_cast<size_t>(index + run)] ==
+		                           m_blocks[static_cast<size_t>(index)] + run) {
 			++run;
 		}
 		int64_t available = run * m_blockSize - within;
