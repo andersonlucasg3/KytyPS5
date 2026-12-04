@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <ranges>
@@ -41,9 +42,31 @@ struct Frame {
 	uint64_t checksum        = 0; // XXH3 of the compressed bytes.
 };
 
+// KYTY_SHADER_STORE_STAMP replaces the build stamp with a hash of its value, so a store survives
+// rebuilds during development. Any non-empty string works; a different value invalidates the store
+// like a new build would. Zero when the variable is unset or empty.
+uint64_t OverrideBuildStamp() {
+	static const auto stamp = []() -> uint64_t {
+		const char* value = std::getenv("KYTY_SHADER_STORE_STAMP");
+		if (value == nullptr || value[0] == '\0') {
+			return 0;
+		}
+		const auto hash = static_cast<uint64_t>(XXH3_64bits(value, std::strlen(value)));
+		// Zero means "build unknown" and disables the store, so an unlucky hash becomes one.
+		const auto result = hash == 0 ? uint64_t {1} : hash;
+		Log::WriteToConsoleAndLog(
+		    fmt::format("shader store: using override stamp 0x{:016x}\n", result));
+		return result;
+	}();
+	return stamp;
+}
+
 // Changes with every build, so records never meet code that encodes them differently. Zero when
-// the executable cannot be found.
+// the executable cannot be found or KYTY_SHADER_STORE_STAMP provides a stable stamp.
 uint64_t BuildStamp() {
+	if (const auto stamp = OverrideBuildStamp(); stamp != 0) {
+		return stamp;
+	}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	std::array<wchar_t, 32768> name {};
 	GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
