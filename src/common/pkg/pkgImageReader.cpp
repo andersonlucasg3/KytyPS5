@@ -1,14 +1,18 @@
 #include "common/pkg/pkgImageReader.h"
 
+#include "common/parallelFor.h"
 #include "common/pkg/packageError.h"
 #include "common/pkg/packageSource.h"
 #include "common/pkg/pkgDetect.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <thread>
 #include <utility>
 
 namespace Common::Pkg {
@@ -28,6 +32,16 @@ uint64_t NextPackageId() {
 bool StatsEnabled() {
 	const char* value = std::getenv("KYTY_PKG_STATS");
 	return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+// Cap for one read's decode fan-out. The block cache limiter (min(hw, 4)) is
+// still the real bound on simultaneous decodes; this just stops a read from
+// queuing more workers than that limiter can serve.
+constexpr size_t kMaxParallelDecodeThreads = 4;
+
+bool ParallelDecodeEnabled() {
+	const char* value = std::getenv("KYTY_PKG_PARALLEL_DECODE");
+	return value == nullptr || value[0] != '0';
 }
 
 } // namespace
@@ -57,7 +71,9 @@ void PkgImageReader::PrintStats() const {
 	std::fprintf(stdout,
 	             "KYTY_PKG_STATS pkg_id=%llu hits=%llu misses=%llu decodes=%llu "
 	             "coalesced_waits=%llu evictions=%llu bytes_decoded=%llu "
-	             "readahead_blocks=%llu cache_hits=%llu cache_misses=%llu "
+	             "readahead_blocks=%llu parallel_reads=%llu parallel_blocks=%llu "
+	             "parallel_decode_ms=%llu "
+	             "cache_hits=%llu cache_misses=%llu "
 	             "cache_decodes=%llu cache_bytes=%zu cache_budget=%zu\n",
 	             static_cast<unsigned long long>(m_packageId),
 	             static_cast<unsigned long long>(m_stats.hits.load(std::memory_order_relaxed)),
@@ -68,6 +84,13 @@ void PkgImageReader::PrintStats() const {
 	             static_cast<unsigned long long>(
 	                 m_stats.bytesDecoded.load(std::memory_order_relaxed)),
 	             static_cast<unsigned long long>(m_stats.readAhead.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(
+	                 m_stats.parallelReads.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(
+	                 m_stats.parallelBlocks.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(
+	                 m_stats.parallelNanos.load(std::memory_order_relaxed) /
+	                 1'000'000),
 	             static_cast<unsigned long long>(cache.hits),
 	             static_cast<unsigned long long>(cache.misses),
 	             static_cast<unsigned long long>(cache.decodes),
@@ -259,18 +282,72 @@ uint64_t PkgImageReader::Read(uint64_t id, uint64_t offset, uint32_t size, void*
 	uint64_t done = 0;
 	int64_t position = begin;
 	try {
+		// Collect the block segments covering this read first: the metadata walk
+		// stays sequential and only the decodes of the blocks are spread out.
+		struct Segment {
+			size_t   index     = 0;
+			uint64_t within    = 0;
+			uint64_t length    = 0;
+			uint64_t outOffset = 0;
+		};
+		std::vector<Segment> segments;
+		uint64_t             outOffset = 0;
 		while (position < end) {
-			const size_t index = m_image->FindBlock(position);
-			const auto& block = m_image->GetBlock(index);
+			const size_t  index  = m_image->FindBlock(position);
+			const auto&   block  = m_image->GetBlock(index);
 			const int64_t within = position - block.logical;
 			const uint64_t length = std::min<uint64_t>(
 			    static_cast<uint64_t>(block.uncompressed - within),
 			    static_cast<uint64_t>(end - position));
-			auto decoded = GetBlock(index);
-			std::memcpy(out + done, decoded->data() + within,
-			            static_cast<size_t>(length));
-			done += length;
+			segments.push_back({index, static_cast<uint64_t>(within), length, outOffset});
+			outOffset += length;
 			position += static_cast<int64_t>(length);
+		}
+
+		const unsigned hw    = std::max(1u, std::thread::hardware_concurrency());
+		const size_t   lanes = std::min<size_t>({segments.size(), kMaxParallelDecodeThreads, hw});
+		if (segments.size() > 1 && lanes > 1 && ParallelDecodeEnabled()) {
+			// Decode every block of the range concurrently, then copy in file
+			// order. ParallelFor caps the fan-out; the block cache limiter still
+			// caps how many decodes actually run at once.
+			std::vector<std::shared_ptr<const std::vector<uint8_t>>> decoded(segments.size());
+			std::vector<std::exception_ptr>                          errors(segments.size());
+			std::atomic<size_t>                                      next {0};
+			const auto started = std::chrono::steady_clock::now();
+			Common::ParallelFor(lanes, [&](size_t) {
+				for (auto i = next.fetch_add(1, std::memory_order_relaxed);
+				     i < segments.size(); i = next.fetch_add(1, std::memory_order_relaxed)) {
+					try {
+						decoded[i] = GetBlock(segments[i].index);
+					} catch (...) {
+						errors[i] = std::current_exception();
+					}
+				}
+			});
+			const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
+			    std::chrono::steady_clock::now() - started).count();
+			m_stats.parallelReads.fetch_add(1, std::memory_order_relaxed);
+			m_stats.parallelBlocks.fetch_add(segments.size(), std::memory_order_relaxed);
+			m_stats.parallelNanos.fetch_add(static_cast<uint64_t>(nanos),
+			                                std::memory_order_relaxed);
+			for (size_t i = 0; i < segments.size(); ++i) {
+				// A failed block stops the copy where the sequential path would
+				// have stopped: `done` keeps the bytes already written.
+				if (errors[i]) {
+					std::rethrow_exception(errors[i]);
+				}
+				const Segment& segment = segments[i];
+				std::memcpy(out + segment.outOffset, decoded[i]->data() + segment.within,
+				            static_cast<size_t>(segment.length));
+				done += segment.length;
+			}
+		} else {
+			for (const Segment& segment: segments) {
+				auto decoded = GetBlock(segment.index);
+				std::memcpy(out + segment.outOffset, decoded->data() + segment.within,
+				            static_cast<size_t>(segment.length));
+				done += segment.length;
+			}
 		}
 
 		bool sequential = false;

@@ -68,6 +68,9 @@ private:
 		std::atomic<uint64_t> coalesced {0};
 		std::atomic<uint64_t> bytesDecoded {0};
 		std::atomic<uint64_t> readAhead {0};
+		std::atomic<uint64_t> parallelReads {0};
+		std::atomic<uint64_t> parallelBlocks {0};
+		std::atomic<uint64_t> parallelNanos {0};
 	};
 	std::unique_ptr<Ps5Package> m_package;
 	PkgNodeTree                 m_tree;
