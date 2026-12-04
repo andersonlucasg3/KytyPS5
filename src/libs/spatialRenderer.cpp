@@ -1,5 +1,6 @@
 #include "libs/spatialRenderer.h"
 
+#include "common/trace.h"
 #include "libs/audio_internal.h"
 
 #define AL_ALEXT_PROTOTYPES
@@ -186,6 +187,10 @@ std::unique_ptr<SpatialRenderer> SpatialRenderer::Open(uint32_t frames, uint32_t
 
 bool SpatialRenderer::Render(std::span<const SpatialObject> objects, std::vector<float>& output,
                              bool include_silence) {
+	Common::Trace::Scope trace("audio", "audio.spatial_render");
+	trace.U("objects", objects.size())
+	    .U("frames", m->frames)
+	    .B("include_silence", include_silence);
 	std::array<int, 2> orders {};
 	bool               fed = false;
 	for (const auto& obj: objects) {
@@ -199,7 +204,10 @@ bool SpatialRenderer::Render(std::span<const SpatialObject> objects, std::vector
 		}
 	}
 	output.clear();
-	if (!include_silence && !fed && !m->draining) return true;
+	if (!include_silence && !fed && !m->draining) {
+		trace.B("skipped", true).U("bytes", 0).B("empty", true).B("ok", true);
+		return true;
+	}
 	for (size_t i = 0; i < orders.size(); ++i) {
 		const auto n = orders[i] + 1;
 		m->beds[i].assign(orders[i] ? size_t(m->frames) * n * n : 0, 0);
@@ -237,7 +245,15 @@ bool SpatialRenderer::Render(std::span<const SpatialObject> objects, std::vector
 	m->retiring.clear();
 	m->draining = fed || std::any_of(output.begin(), output.end(), [](float s) { return s != 0; });
 	if (!include_silence && !m->draining) output.clear();
-	const auto error = alGetErrorDirect(m->context);
-	return alcGetError(m->device) == ALC_NO_ERROR && error == AL_NO_ERROR;
+	const auto al_error  = alGetErrorDirect(m->context);
+	const auto alc_error = alcGetError(m->device);
+	const bool ok        = alc_error == ALC_NO_ERROR && al_error == AL_NO_ERROR;
+	trace.U("bytes", static_cast<uint64_t>(output.size()) * sizeof(float))
+	    .B("empty", output.empty())
+	    .B("fed", fed)
+	    .B("ok", ok)
+	    .I("alc_code", alc_error)
+	    .I("al_code", al_error);
+	return ok;
 }
 } // namespace Libs::Audio

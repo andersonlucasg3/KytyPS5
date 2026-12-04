@@ -6,6 +6,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
+#include "common/trace.h"
 #include "kernel/pthread.h"
 #include "libs/audio_internal.h"
 #include "libs/controller.h"
@@ -16,6 +17,7 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <magic_enum.hpp>
 #include <vector>
@@ -48,6 +50,48 @@ struct OutputClock {
 		return deadline;
 	}
 };
+
+struct PcmLevels {
+	uint64_t peak = 0; // linear amplitude, 1e6 = 0 dBFS
+	uint64_t rms  = 0;
+};
+
+// Content check for a PCM block: the first 4096 interleaved samples, normalized to 1e6 = full
+// scale. Only the trace consumes it, so call sites guard it with Trace::Active().
+PcmLevels MeasurePcmLevels(const void* data, uint64_t sample_count, bool is_float) {
+	constexpr uint64_t kMaxSamples = 4096;
+	constexpr double   kScale      = 1.0e6;
+
+	PcmLevels levels {};
+	if (data == nullptr || sample_count == 0) {
+		return levels;
+	}
+	const auto count = std::min(sample_count, kMaxSamples);
+	double     peak  = 0.0;
+	double     sum   = 0.0;
+	if (is_float) {
+		const auto* samples = static_cast<const float*>(data);
+		for (uint64_t i = 0; i < count; ++i) {
+			const auto value = static_cast<double>(samples[i]);
+			if (!std::isfinite(value)) {
+				continue;
+			}
+			peak = std::max(peak, std::abs(value));
+			sum += value * value;
+		}
+	} else {
+		const auto* samples = static_cast<const int16_t*>(data);
+		for (uint64_t i = 0; i < count; ++i) {
+			const auto value = static_cast<double>(samples[i]) / 32768.0;
+			peak             = std::max(peak, std::abs(value));
+			sum += value * value;
+		}
+	}
+	levels.peak = static_cast<uint64_t>(std::llround(std::min(peak, 2.0) * kScale));
+	levels.rms  = static_cast<uint64_t>(
+	    std::llround(std::min(std::sqrt(sum / static_cast<double>(count)), 2.0) * kScale));
+	return levels;
+}
 
 static bool audio_out_port_type_is_valid(int type) {
 	return (type >= AUDIO_OUT_PORT_TYPE_MAIN && type <= AUDIO_OUT_PORT_TYPE_PADSPK) ||
@@ -155,7 +199,7 @@ private:
 	static const void*     PrepareOutputBuffer(const PortOut& port, const void* data,
 	                                           std::vector<uint8_t>* buffer, float gain,
 	                                           const float* gains);
-	static bool QueueSdlAudio(PortOut* port, const void* data, bool blocking, float gain,
+	static bool QueueSdlAudio(int handle, PortOut* port, const void* data, bool blocking, float gain,
 	                          const float* gains);
 };
 
@@ -365,11 +409,21 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
 	return buffer->data();
 }
 
-bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float gain,
+bool Audio::QueueSdlAudio(int handle, PortOut* port, const void* data, bool blocking, float gain,
                           const float* gains) {
 	EXIT_IF(port == nullptr);
 
+	Common::Trace::Scope trace("audio", "audio.queue_sdl");
+	trace.U("handle", static_cast<uint64_t>(handle))
+	    .U("type", static_cast<uint64_t>(port->type))
+	    .U("channels", OutputChannels(*port))
+	    .U("frames", port->samples_num)
+	    .B("blocking", blocking);
+	// Arg bitmask: 1 no device, 2 200 ms timeout/clear, 4 underrun, 8 SDL put failed.
+	uint32_t trace_flags = 0;
+
 	if (port->stream == nullptr || data == nullptr) {
+		trace.U("flags", 1u);
 		return false;
 	}
 
@@ -378,6 +432,12 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 	const auto           output_channels = OutputChannels(*port);
 	const auto           prepared_size =
 	    BytesPerSample(port->format) * output_channels * port->samples_num;
+	if (trace.Active()) {
+		const auto levels =
+		    MeasurePcmLevels(prepared_data, prepared_size / BytesPerSample(port->format),
+		                     FormatIsFloat(port->format));
+		trace.U("peak", levels.peak).U("rms", levels.rms);
+	}
 
 	uint32_t min_queued_size = 0;
 	if (blocking) {
@@ -389,8 +449,10 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		min_queued_size           = prepared_size * std::clamp(buffers, 2u, 16u);
 		const auto wait_start      = LibKernel::KernelGetProcessTime();
 		auto       queued          = SDL_GetAudioStreamQueued(port->stream);
+		trace.U("min_queued", min_queued_size).I("queued_before", queued);
 		while (queued > static_cast<int>(min_queued_size)) {
 			if (LibKernel::KernelGetProcessTime() - wait_start > 200000) {
+				trace_flags |= 2;
 				SDL_ClearAudioStream(port->stream);
 				port->queue_primed = false;
 				break;
@@ -398,18 +460,27 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 			Common::Thread::SleepMicro(1000);
 			queued = SDL_GetAudioStreamQueued(port->stream);
 		}
+		if (trace.Active()) {
+			trace.U("waited_us", LibKernel::KernelGetProcessTime() - wait_start);
+		}
 		if (queued < static_cast<int>(prepared_size)) {
 			if (port->queue_primed) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::AudioUnderruns);
 			}
+			trace_flags |= 4;
 			port->queue_primed = false;
 		}
 	}
 
 	if (!SDL_PutAudioStreamData(port->stream, prepared_data, static_cast<int>(prepared_size))) {
 		LOGF("AudioOut: SDL_PutAudioStreamData failed: %s\n", SDL_GetError());
+		trace.U("flags", trace_flags | 8u);
 		port->queue_primed = false;
 		return false;
+	}
+	if (trace.Active()) {
+		trace.I("queued_after", SDL_GetAudioStreamQueued(port->stream)).U("flags", trace_flags);
+		Common::Trace::Instant("audio", "audio.queue_sdl_state", trace.MutableArgs());
 	}
 	// Unpaced priming must not advance the playback deadline into the future.
 	if (!port->queue_primed) {
@@ -544,6 +615,9 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 	EXIT_NOT_IMPLEMENTED(num == 0 || num > OUT_PORTS_MAX);
 	EXIT_NOT_IMPLEMENTED(!AudioOutValid(params[0].handle));
 
+	Common::Trace::Scope trace("audio", "audio.outputs");
+	trace.U("num", num).B("blocking", blocking);
+
 	const auto&                     first_port = m_out_ports[params[0].handle.GetId()];
 	std::array<bool, OUT_PORTS_MAX> paced {};
 	bool                            any_device = false;
@@ -559,7 +633,8 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 		        : 1.0f;
 
 		uint64_t controller_queued_us = 0;
-		bool controller_uses_bluetooth = false;
+		bool     controller_uses_bluetooth = false;
+		bool     queued_to_sdl             = false;
 		if (port.haptics != nullptr) {
 			// Keep the stream alive against close and volume changes.
 			Common::LockGuard lock(m_mutex);
@@ -573,7 +648,9 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 		if (controller_queued_us == 0) {
 			// No DualSense took it (e.g. it was unplugged); a pad speaker port plays on the main
 			// output instead, and a vibration port has none.
-			if (QueueSdlAudio(&port, params[i].data, blocking, gain, params[i].gains)) {
+			queued_to_sdl = true;
+			if (QueueSdlAudio(params[i].handle.ToInt(), &port, params[i].data, blocking, gain,
+			                  params[i].gains)) {
 				any_device = true;
 				paced[i]   = port.queue_primed;
 			}
@@ -592,6 +669,31 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 				}
 			}
 		}
+		// One event per submitted port: which sink took it and why the SDL path was skipped.
+		uint64_t peak = 0;
+		uint64_t rms  = 0;
+		if (trace.Active()) {
+			const auto levels = MeasurePcmLevels(
+			    params[i].data, static_cast<uint64_t>(port.samples_num) * port.channels_num,
+			    FormatIsFloat(port.format));
+			peak = levels.peak;
+			rms  = levels.rms;
+		}
+		Common::Trace::Instant(
+		    "audio", "audio.outputs_port",
+		    Common::Trace::Args {}
+		        .U("handle", static_cast<uint64_t>(params[i].handle.ToInt()))
+		        .U("type", static_cast<uint64_t>(port.type))
+		        .B("haptics", port.haptics != nullptr)
+		        .B("stream", port.stream != nullptr)
+		        .B("data", params[i].data != nullptr)
+		        .U("samples_num", port.samples_num)
+		        .U("freq", port.freq)
+		        .U("controller_queued_us", controller_queued_us)
+		        .B("queued_to_sdl", queued_to_sdl)
+		        .B("paced", paced[i])
+		        .U("peak", peak)
+		        .U("rms", rms));
 	}
 
 	// Submit the whole batch before pacing it. Audible devices own its cadence while
@@ -609,9 +711,13 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 		}
 	}
 	if (deadline > now) {
+		trace.U("sleep_us", deadline - now);
 		Common::Thread::SleepMicro(deadline - now);
 	}
 
+	trace.U("frames", first_port.samples_num)
+	    .U("queued_ports", num)
+	    .B("any_device", any_device);
 	return first_port.samples_num;
 }
 

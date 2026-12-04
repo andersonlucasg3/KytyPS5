@@ -1,11 +1,13 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
 
@@ -15,6 +17,26 @@ namespace {
 	EXIT("SPIR-V validation failed: hash=0x%016" PRIx64 " stage=%u reason=%s\n",
 	     program.shader_hash, static_cast<unsigned>(program.stage), reason);
 	std::abort();
+}
+
+// Debug-only consistency check of the value IR. It maps every block and instruction of the program
+// before emitting, which costs seconds on the large shaders games produce, so it stays off unless
+// explicitly requested through the environment.
+bool ValidateShaderIREnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_VALIDATE_SHADER_IR");
+		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+			return false;
+		}
+
+		LOGF("Shader IR validation enabled: every SPIR-V emit validates the value IR "
+		     "(KYTY_VALIDATE_SHADER_IR=%s)\n",
+		     value);
+
+		return true;
+	}();
+
+	return enabled;
 }
 
 } // namespace
@@ -28,7 +50,9 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	    !program.shader_info_complete) {
 		Fail(program, "SPIR-V emitter requires a fully planned native shader program");
 	}
-	IR::ValidateProgram(program);
+	if (ValidateShaderIREnabled()) {
+		IR::ValidateProgram(program);
+	}
 	program.bindings = {};
 	EmitterState state(program, input_info, profile);
 	state.push_data = push_data;

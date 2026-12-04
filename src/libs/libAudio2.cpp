@@ -2,6 +2,7 @@
 #include "common/common.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
+#include "common/trace.h"
 #include "kernel/pthread.h"
 #include "libs/audio.h"
 #include "libs/audio_internal.h"
@@ -387,6 +388,8 @@ static bool audioout2_context_has_queueable_device(const AudioOut2ContextState& 
 
 static int audioout2_queue_context_audio(AudioOut2ContextHandle ctx, AudioOut2Submission& out,
                                          bool blocking) {
+	Common::Trace::Scope trace("audio", "audio2.queue_context");
+	trace.U("ctx", ctx).B("blocking", blocking);
 	Common::LockGuard submit_lock(out.mutex);
 	g_audioout2_state_mutex.Lock();
 	auto* context = audioout2_find_context_locked(ctx);
@@ -417,14 +420,36 @@ static int audioout2_queue_context_audio(AudioOut2ContextHandle ctx, AudioOut2Su
 		state.pcm_data.clear();
 	}
 	g_audioout2_state_mutex.Unlock();
+	trace.B("has_renderer", renderer != nullptr).U("objects", out.objects.size());
 	if (renderer) {
-		if (!renderer->Render(out.objects, out.object_mix)) return AUDIO_OUT2_ERROR_OUT_OF_RESOURCE;
-		if (!out.object_mix.empty())
+		const bool     render_ok   = renderer->Render(out.objects, out.object_mix);
+		const uint64_t mix_samples = out.object_mix.size();
+		const uint64_t mix_bytes   = mix_samples * sizeof(float);
+		const size_t   channels    = AudioInternal::GetMainOutput().channels;
+		const uint64_t mix_frames  = channels != 0 ? mix_samples / channels : 0;
+		trace.B("render_ok", render_ok)
+		    .B("mix_empty", out.object_mix.empty())
+		    .U("mix_bytes", mix_bytes)
+		    .U("mix_frames", mix_frames)
+		    .U("mix_samples", mix_samples);
+		if (!render_ok) {
+			trace.B("render_error", true);
+			return AUDIO_OUT2_ERROR_OUT_OF_RESOURCE;
+		}
+		if (!out.object_mix.empty()) {
 			params[count++] = {renderer->OutputHandle(), out.object_mix.data()};
+			Common::Trace::Instant("audio", "audio2.object_mix",
+			                       Common::Trace::Args {}
+			                           .U("handle", static_cast<uint64_t>(renderer->OutputHandle()))
+			                           .U("frames", mix_frames)
+			                           .U("bytes", mix_bytes));
+		}
 	}
 	if (count) {
 		(void)AudioInternal::AudioOutOutputs(params.data(), count, blocking);
 	}
+	trace.U("params", count);
+	Common::Trace::Instant("audio", "audio2.queue_context_state", trace.MutableArgs());
 	return OK;
 }
 static void audioout2_close_audio_handle(int audio_handle) {
@@ -564,19 +589,28 @@ int KYTY_SYSV_ABI AudioOut2ContextSetAttributes(AudioOut2ContextHandle    ctx,
 
 // Advance reserves a grain. A full queue changes nothing and keeps the port attributes locked.
 int KYTY_SYSV_ABI AudioOut2ContextAdvance(AudioOut2ContextHandle ctx) {
+	Common::Trace::Scope trace("audio", "audio2.advance");
+	trace.U("ctx", ctx);
 	Common::LockGuard lock(g_audioout2_state_mutex);
 	auto*             state = audioout2_find_context_locked(ctx);
 	if (state == nullptr) {
+		trace.B("invalid", true);
 		return AUDIO_OUT2_ERROR_INVALID_PARAM;
 	}
 	audioout2_update_context_locked(state);
+	trace.U("queued", state->queued)
+	    .U("reserved", state->reserved)
+	    .U("depth", state->queue_depth);
 	if (state->queued + state->reserved >= state->queue_depth) {
+		trace.B("not_ready", true);
+		Common::Trace::Instant("audio", "audio2.advance_state", trace.MutableArgs());
 		return AUDIO_OUT2_ERROR_NOT_READY;
 	}
 	state->reserved++;
 	for (auto& port: state->ports) {
 		port.attributes_locked = false;
 	}
+	Common::Trace::Instant("audio", "audio2.advance_state", trace.MutableArgs());
 	return OK;
 }
 
@@ -584,17 +618,25 @@ int KYTY_SYSV_ABI AudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t bloc
 	if (blocking > 1) {
 		return AUDIO_OUT2_ERROR_INVALID_PARAM;
 	}
+	Common::Trace::Scope trace("audio", "audio2.push");
+	trace.U("ctx", ctx).B("blocking", blocking != 0);
 	g_audioout2_state_mutex.Lock();
 	auto* state = audioout2_find_context_locked(ctx);
 	if (state == nullptr) {
+		trace.B("invalid", true);
 		g_audioout2_state_mutex.Unlock();
 		return AUDIO_OUT2_ERROR_INVALID_PARAM;
 	}
 	audioout2_update_context_locked(state);
+	trace.U("queued", state->queued)
+	    .U("reserved", state->reserved)
+	    .U("depth", state->queue_depth)
+	    .U("grains", state->num_grains);
 	// A push commits the reserved grains with the ports' PCM; without a reservation the PCM waits
 	// for the next grain. A synchronous push returns with a free queue entry. The SDL queue paces
 	// one carrying PCM to a real device, so the model keeps an entry free for it.
 	const auto reserved = std::exchange(state->reserved, 0u);
+	trace.U("committed", reserved);
 	if (reserved != 0) {
 		const bool device_paced = blocking != 0 && audioout2_context_has_queueable_device(*state);
 		state->queued =
@@ -605,6 +647,7 @@ int KYTY_SYSV_ABI AudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t bloc
 	g_audioout2_state_mutex.Unlock();
 	if (reserved != 0) {
 		const int result = audioout2_queue_context_audio(ctx, submission, blocking != 0);
+		trace.I("queue_result", result);
 		if (result != OK) return result;
 	}
 
@@ -619,6 +662,7 @@ int KYTY_SYSV_ABI AudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t bloc
 		}
 		Common::Thread::SleepMicro(sleep_micros);
 	}
+	Common::Trace::Instant("audio", "audio2.push_state", trace.MutableArgs());
 	return OK;
 }
 
