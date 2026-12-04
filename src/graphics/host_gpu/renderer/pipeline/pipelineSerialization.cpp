@@ -177,10 +177,14 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 		file.Read(bytes.data(), static_cast<uint32_t>(bytes.size()), &read);
 		bytes.resize(read);
 	}
-	// Several threads compiling pipelines at once trips a crash inside NVIDIA's
-	// libnvidia-glvkspirv, so that driver warms up serially; elsewhere the work stays spread
-	// over the pool.
-	const bool   serial  = m_graphics.physical_device_properties.vendorID == 0x10DEu;
+	// The stored pipelines warm up on the pool. The old NVIDIA-only serial path is gone: on an
+	// RTX 5070 the pool compiled 808 stored pipelines without failing, while a single thread did
+	// not finish the same store. KYTY_SERIAL_PIPELINE_WARMUP=1 serializes it again for a driver
+	// that cannot take concurrent pipeline compilation.
+	const auto serial = [] {
+		const char* value = std::getenv("KYTY_SERIAL_PIPELINE_WARMUP");
+		return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+	}();
 	const size_t threads = serial ? 1u : Common::ParallelThreads();
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "Shader cache: compiling shaders and pipelines from {} ({:.1f} MB) with {} threads\n",
