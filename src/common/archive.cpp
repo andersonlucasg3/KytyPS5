@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstring>
+#include <list>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -163,8 +164,17 @@ std::optional<ParsedPath> ParsePath(const std::filesystem::path& path) {
 	return parsed;
 }
 
-std::mutex                                                              g_readers_mutex;
-std::unordered_map<std::filesystem::path, std::weak_ptr<ArchiveReader>> g_readers;
+using Readers = std::unordered_map<std::filesystem::path, std::shared_ptr<ArchiveReader>>;
+
+// Reopening a package rebuilds its index from the indirect blocks: measured
+// ~540 ms and ~126 MB of reads per open, and the boot probes five different
+// mount points. Hold the most recently used readers strongly so those probes
+// reuse one open package; two entries cover a base package plus an update.
+constexpr size_t kMaxCachedReaders = 2;
+
+std::mutex                       g_readers_mutex;
+Readers                          g_readers;
+std::list<std::filesystem::path> g_readers_lru; // front is the most recently used key.
 
 // Guest stacks can be only 64 KiB. Decompress on an ordinary host stack, then copy into guest
 // memory on the caller so GPU-tracked writes use its fault handler. A single worker bounds host
@@ -391,9 +401,9 @@ std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
 	{
 		std::lock_guard lock(g_readers_mutex);
 		if (auto it = g_readers.find(key); it != g_readers.end()) {
-			if (auto reader = it->second.lock()) {
-				return reader;
-			}
+			g_readers_lru.remove(key);
+			g_readers_lru.push_front(key);
+			return it->second;
 		}
 	}
 	// Do not hold the cache mutex while opening an unrelated archive from disk.
@@ -402,12 +412,18 @@ std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
 		return {};
 	}
 	std::lock_guard lock(g_readers_mutex);
-	std::erase_if(g_readers, [](const auto& entry) { return entry.second.expired(); });
-	auto& cached = g_readers[key];
-	if (auto existing = cached.lock()) {
-		return existing;
+	if (auto it = g_readers.find(key); it != g_readers.end()) {
+		// Another thread opened the same archive while the cache mutex was released.
+		g_readers_lru.remove(key);
+		g_readers_lru.push_front(key);
+		return it->second;
 	}
-	cached = reader;
+	g_readers.emplace(key, reader);
+	g_readers_lru.push_front(key);
+	while (g_readers_lru.size() > kMaxCachedReaders) {
+		g_readers.erase(g_readers_lru.back());
+		g_readers_lru.pop_back();
+	}
 	return reader;
 }
 
