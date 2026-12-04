@@ -349,6 +349,13 @@ struct ShaderMappedData {
 };
 
 void ShaderInit();
+
+// Set while the pipeline lookahead scans. GetProgram then serves only programs the cache already
+// holds and reports a miss instead of compiling, so a speculative scan never compiles a shader.
+// Thread-local: the scan runs on the render thread.
+void SetLookaheadCacheOnly(bool enabled);
+bool LookaheadCacheOnly();
+
 void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data);
 uint32_t ShaderPixelExportTarget(uint32_t shader_mask, uint32_t export_index);
 

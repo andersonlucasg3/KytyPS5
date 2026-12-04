@@ -59,6 +59,16 @@ void ShaderInit() {
 	g_shader_map = std::make_unique<std::unordered_map<uint64_t, ShaderMapEntry>>();
 }
 
+static thread_local bool g_lookahead_cache_only = false;
+
+void SetLookaheadCacheOnly(bool enabled) {
+	g_lookahead_cache_only = enabled;
+}
+
+bool LookaheadCacheOnly() {
+	return g_lookahead_cache_only;
+}
+
 // The program's code and, at align16(code size), its literal buffer, as sized by the 0x30-byte
 // footer that ends a binary; the whole binary when the footer is unknown.
 static uint32_t ShaderProgramSize(const uint32_t* binary, uint32_t size) {

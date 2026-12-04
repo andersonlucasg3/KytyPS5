@@ -32,6 +32,25 @@ constexpr uint32_t LookaheadWindowDwords = 2048;
 constexpr uint32_t LookaheadWindowEvents = 32;
 constexpr uint32_t MaxSkipLogs           = 64;
 
+// Sets the lookahead's shader cache policy for one scan and restores it on every exit.
+class LookaheadCacheOnlyScope {
+public:
+	explicit LookaheadCacheOnlyScope(bool cache_only): m_set(cache_only) {
+		if (m_set) {
+			SetLookaheadCacheOnly(true);
+		}
+	}
+	~LookaheadCacheOnlyScope() {
+		if (m_set) {
+			SetLookaheadCacheOnly(false);
+		}
+	}
+	KYTY_CLASS_NO_COPY(LookaheadCacheOnlyScope);
+
+private:
+	bool m_set;
+};
+
 bool IsDrawOpcode(uint32_t opcode) {
 	switch (opcode) {
 		case Pm4::IT_DRAW_INDIRECT:
@@ -211,22 +230,24 @@ constexpr size_t   MaxStopReasons    = 8;
 
 // The lookahead runs on the GPU thread, one scan at a time, so the totals need no locking.
 struct LookaheadStats {
-	uint64_t scans         = 0;
-	uint64_t scanned_dw    = 0;
-	uint64_t events        = 0;
-	uint64_t attempts      = 0;
-	uint64_t enqueued      = 0;
-	uint64_t deduped       = 0;
-	uint64_t dropped       = 0;
-	uint64_t skipped       = 0;
-	uint64_t queue         = 0;
-	uint64_t queue_peak    = 0;
-	uint64_t workers       = 0;
-	uint64_t workers_peak  = 0;
-	uint64_t last_attempts = 0;
-	uint64_t last_enqueued = 0;
-	uint64_t last_deduped  = 0;
-	uint64_t last_dropped  = 0;
+	uint64_t scans              = 0;
+	uint64_t scanned_dw         = 0;
+	uint64_t events             = 0;
+	uint64_t attempts           = 0;
+	uint64_t enqueued           = 0;
+	uint64_t deduped            = 0;
+	uint64_t dropped            = 0;
+	uint64_t skipped            = 0;
+	uint64_t shader_misses      = 0;
+	uint64_t queue              = 0;
+	uint64_t queue_peak         = 0;
+	uint64_t workers            = 0;
+	uint64_t workers_peak       = 0;
+	uint64_t last_attempts      = 0;
+	uint64_t last_enqueued      = 0;
+	uint64_t last_deduped       = 0;
+	uint64_t last_dropped       = 0;
+	uint64_t last_shader_misses = 0;
 	std::unordered_map<uint32_t, uint64_t> stops;
 	uint32_t logged_scans = 0;
 	std::chrono::steady_clock::time_point next_scan_log;
@@ -243,19 +264,22 @@ void RecordLookaheadScan(const PipelineCache::PrefetchCounters& counters, uint32
 	auto&      stats = LookaheadScanStats();
 	const auto now   = std::chrono::steady_clock::now();
 
-	const auto attempts = counters.attempts - stats.last_attempts;
-	const auto enqueued = counters.enqueued - stats.last_enqueued;
-	const auto deduped  = counters.deduped - stats.last_deduped;
-	const auto dropped  = counters.dropped - stats.last_dropped;
-	stats.last_attempts = counters.attempts;
-	stats.last_enqueued = counters.enqueued;
-	stats.last_deduped  = counters.deduped;
-	stats.last_dropped  = counters.dropped;
+	const auto attempts      = counters.attempts - stats.last_attempts;
+	const auto enqueued      = counters.enqueued - stats.last_enqueued;
+	const auto deduped       = counters.deduped - stats.last_deduped;
+	const auto dropped       = counters.dropped - stats.last_dropped;
+	const auto shader_misses = counters.shader_misses - stats.last_shader_misses;
+	stats.last_attempts      = counters.attempts;
+	stats.last_enqueued      = counters.enqueued;
+	stats.last_deduped       = counters.deduped;
+	stats.last_dropped       = counters.dropped;
+	stats.last_shader_misses = counters.shader_misses;
 
 	stats.scans++;
 	stats.scanned_dw += scanned_dw;
 	stats.events += events;
 	stats.skipped += skipped;
+	stats.shader_misses += shader_misses;
 	stats.attempts += attempts;
 	stats.enqueued += enqueued;
 	stats.deduped += deduped;
@@ -308,13 +332,13 @@ void RecordLookaheadScan(const PipelineCache::PrefetchCounters& counters, uint32
 	const auto scans = static_cast<double>(stats.scans);
 	const auto line  = fmt::format(
 	    "PSO lookahead stats: scans={} dw_avg={:.1f} events_avg={:.2f} att_avg={:.2f} "
-	    "enq_avg={:.2f} dedup_avg={:.2f} skipped={} dropped={} queue={} queue_peak={} "
-	    "workers={} workers_peak={} stops={}",
+	    "enq_avg={:.2f} dedup_avg={:.2f} shader_misses={} skipped={} dropped={} queue={} "
+	    "queue_peak={} workers={} workers_peak={} stops={}",
 	    stats.scans, static_cast<double>(stats.scanned_dw) / scans,
 	    static_cast<double>(stats.events) / scans, static_cast<double>(stats.attempts) / scans,
 	    static_cast<double>(stats.enqueued) / scans, static_cast<double>(stats.deduped) / scans,
-	    stats.skipped, stats.dropped, stats.queue, stats.queue_peak, stats.workers,
-	    stats.workers_peak, reasons.empty() ? "none" : reasons);
+	    stats.shader_misses, stats.skipped, stats.dropped, stats.queue, stats.queue_peak,
+	    stats.workers, stats.workers_peak, reasons.empty() ? "none" : reasons);
 	LOGF("%s\n", line.c_str());
 }
 
@@ -347,12 +371,27 @@ bool PipelinePrefetchCompileEnabled() {
 	return enabled;
 }
 
+bool PipelinePrefetchCacheOnlyEnabled() {
+	static const bool enabled = [] {
+		if (!PipelinePrefetchEnabled()) {
+			return false;
+		}
+		const char* value = std::getenv("KYTY_PREFETCH_CACHE_ONLY");
+		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+			return false;
+		}
+		LOGF("GPU: pipeline prefetch cache-only mode enabled (KYTY_PREFETCH_CACHE_ONLY=%s)\n", value);
+		return true;
+	}();
+	return enabled;
+}
+
 bool IsPipelinePrefetchOpcode(uint32_t opcode) {
 	return IsDrawOpcode(opcode) || IsDispatchOpcode(opcode);
 }
 
 void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uint32_t offset_dw) {
-	const bool diagnostics = PipelinePrefetchCompileEnabled();
+	const bool diagnostics = PipelinePrefetchCompileEnabled() || PipelinePrefetchCacheOnlyEnabled();
 	const auto report      = [&](uint32_t scanned_dw, uint32_t event_count, uint32_t skipped,
 	                             LookaheadStop stop, uint32_t opcode) {
 		if (!diagnostics) {
@@ -372,6 +411,9 @@ void CommandProcessor::PipelineLookahead(std::span<const uint32_t> commands, uin
 		return;
 	}
 	offset_dw += first_size;
+
+	// A cache-only scan never compiles: GetProgram serves cached programs and counts the misses.
+	const LookaheadCacheOnlyScope cache_only(PipelinePrefetchCacheOnlyEnabled());
 
 	CommandProcessor sim(m_renderer, m_interrupt_event_id);
 	sim.GetCtx()                           = m_ctx;

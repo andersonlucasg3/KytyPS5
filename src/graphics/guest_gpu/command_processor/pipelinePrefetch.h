@@ -12,6 +12,11 @@ bool PipelinePrefetchEnabled();
 // the environment once and has no effect unless KYTY_PREFETCH_PIPELINES is on.
 bool PipelinePrefetchCompileEnabled();
 
+// KYTY_PREFETCH_CACHE_ONLY: derives the keys of future draws and dispatches only from programs
+// the pipeline cache already holds, never compiling a shader. Reads the environment once and has
+// no effect unless KYTY_PREFETCH_PIPELINES is on.
+bool PipelinePrefetchCacheOnlyEnabled();
+
 // Draw and dispatch opcodes that can trigger a lookahead scan.
 bool IsPipelinePrefetchOpcode(uint32_t opcode);
 

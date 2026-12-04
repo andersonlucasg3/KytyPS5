@@ -210,14 +210,16 @@ public:
 
 	// Queue progress for the lookahead's scan diagnostics.
 	struct PrefetchCounters {
-		uint64_t attempts     = 0;
-		uint64_t enqueued     = 0;
-		uint64_t deduped      = 0;
-		uint64_t dropped      = 0;
-		uint64_t queue        = 0;
-		uint64_t queue_peak   = 0;
-		uint64_t workers      = 0;
-		uint64_t workers_peak = 0;
+		uint64_t attempts      = 0;
+		uint64_t enqueued      = 0;
+		uint64_t deduped       = 0;
+		uint64_t dropped       = 0;
+		// Lookahead lookups that found no cached program and skipped the event.
+		uint64_t shader_misses = 0;
+		uint64_t queue         = 0;
+		uint64_t queue_peak    = 0;
+		uint64_t workers       = 0;
+		uint64_t workers_peak  = 0;
 	};
 	[[nodiscard]] PrefetchCounters GetPrefetchCounters();
 
@@ -365,6 +367,8 @@ private:
 	std::unordered_map<ProgramKey, Program, ProgramKeyHash> m_program_cache;
 	// Modules compiled per stage.
 	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};
+	// Lookahead lookups that found no cached program and were skipped instead of compiled.
+	std::atomic<uint64_t> m_lookahead_shader_misses {0};
 	ProgramKey                             m_lookup_key;
 	vk::PipelineCache             m_driver_cache = nullptr;
 	std::filesystem::path         m_driver_cache_path;

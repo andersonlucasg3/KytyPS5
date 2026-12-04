@@ -364,6 +364,14 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (module != nullptr) return bind(*module);
 	}
 
+	// The lookahead runs with this set: a program the cache does not already hold is a miss, not
+	// something to compile on the render thread. Nothing is inserted either, so a speculative
+	// scan never leaves a negative entry behind.
+	if (LookaheadCacheOnly()) {
+		m_lookahead_shader_misses.fetch_add(1, std::memory_order_relaxed);
+		return nullptr;
+	}
+
 	options.shader_hash     = params.hash;
 	options.user_data       = user_data;
 	options.back_code       = params.back_code;
@@ -833,8 +841,12 @@ void PipelineCache::GetGraphicsPrograms(const HW::Context&    context,
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
 	if (pixel_active) {
-		const auto& pixel_module = *GetProgram(pixel_params, pixel_info, push_data);
-		for (const auto& output: pixel_module.info.info.outputs) {
+		const auto* pixel_module = GetProgram(pixel_params, pixel_info, push_data);
+		// The lookahead skips the event when a stage is not cached; the real path never gets null.
+		if (pixel_module == nullptr) {
+			return;
+		}
+		for (const auto& output: pixel_module->info.info.outputs) {
 			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
 			    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
 				state.mrt_mask |= 1u << output.location;
@@ -843,7 +855,9 @@ void PipelineCache::GetGraphicsPrograms(const HW::Context&    context,
 		state.mrt_mask &= color_output_mask;
 	}
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
-		GetProgram(vertex_params[i], vertex_info[i], push_data);
+		if (GetProgram(vertex_params[i], vertex_info[i], push_data) == nullptr) {
+			return;
+		}
 	}
 }
 
@@ -1057,10 +1071,14 @@ std::optional<GraphicsPipelineKey> PipelineCache::LookaheadGraphicsPipeline(
 	state.indirect_draw            = indirect;
 	state.primitive_restart_enable = false;
 	GetGraphicsPrograms(context, user_config, shaders, state);
+	// GetGraphicsPrograms prepares the tessellation stages for kPatch draws only. A cache-only
+	// lookahead can return with a later stage missing, so the stage count comes from the draw's
+	// primitive type, not from the modules it happened to produce.
+	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
 	if (state.vertex_info[0].stage.module == nullptr) {
 		return skip("draw without a vertex program");
 	}
-	for (uint32_t i = 0; i < (state.vertex_info[1].stage.module != nullptr ? 3u : 1u); i++) {
+	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
 		if (state.vertex_info[i].stage.module == nullptr) {
 			return skip("draw without a tessellation program");
 		}
@@ -1794,7 +1812,9 @@ PipelineCache::PrefetchCounters PipelineCache::PrefetchQueue::GetCounters() {
 }
 
 PipelineCache::PrefetchCounters PipelineCache::GetPrefetchCounters() {
-	return m_prefetch.GetCounters();
+	auto counters          = m_prefetch.GetCounters();
+	counters.shader_misses = m_lookahead_shader_misses.load(std::memory_order_relaxed);
+	return counters;
 }
 
 void PipelineCache::PrefetchQueue::Stop() {
