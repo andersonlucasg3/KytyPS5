@@ -1,5 +1,6 @@
 #include "common/pkg/pkgBlockCache.h"
 
+#include "common/config.h"
 #include "common/logging/log.h"
 #include "common/trace.h"
 
@@ -10,6 +11,12 @@
 #include <thread>
 #include <utility>
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#include <windows.h> // IWYU pragma: keep
+#else
+#include <unistd.h>
+#endif
+
 namespace Common::Pkg {
 
 namespace {
@@ -19,6 +26,8 @@ constexpr unsigned kMaxDecodeThreads     = 32;
 
 constexpr size_t kMinBudgetMb     = 64;
 constexpr size_t kMaxBudgetMb     = 8192;
+constexpr size_t kMinDefaultBytes = 256u * 1024u * 1024u;
+constexpr size_t kMaxDefaultBytes = 2u * 1024u * 1024u * 1024u;
 
 constexpr auto   kStatsInterval = std::chrono::seconds {5};
 constexpr double kMib           = 1024.0 * 1024.0;
@@ -51,11 +60,35 @@ unsigned ReadDecodeThreads(const char* value) {
 	return static_cast<unsigned>(std::clamp<unsigned long long>(threads, 1, kMaxDecodeThreads));
 }
 
+// Total physical memory, or 0 when the platform cannot report it.
+size_t PhysicalMemoryBytes() noexcept {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	MEMORYSTATUSEX status {};
+	status.dwLength = sizeof(status);
+	return GlobalMemoryStatusEx(&status) != 0 ? static_cast<size_t>(status.ullTotalPhys) : 0;
+#else
+	const long pages     = sysconf(_SC_PHYS_PAGES);
+	const long page_size = sysconf(_SC_PAGESIZE);
+	if (pages <= 0 || page_size <= 0) {
+		return 0;
+	}
+	return static_cast<size_t>(pages) * static_cast<size_t>(page_size);
+#endif
+}
+
 } // namespace
+
+size_t PkgBlockCache::DefaultBudgetBytes() noexcept {
+	const size_t physical = PhysicalMemoryBytes();
+	if (physical == 0) {
+		return kMaxDefaultBytes;
+	}
+	return std::min(kMaxDefaultBytes, std::max(kMinDefaultBytes, physical / 16u));
+}
 
 size_t PkgBlockCache::BudgetFromEnv() noexcept {
 	const size_t mb = ReadBudgetMb(std::getenv("KYTY_PKG_BLOCK_CACHE_MB"));
-	return mb == 0 ? kDefaultBudgetBytes : mb * 1024u * 1024u;
+	return mb == 0 ? DefaultBudgetBytes() : mb * 1024u * 1024u;
 }
 
 PkgBlockCache::PkgBlockCache(size_t budgetBytes, unsigned maxConcurrentDecodes)
@@ -96,9 +129,12 @@ unsigned PkgBlockCache::DefaultDecodeConcurrency() noexcept {
 	return std::min(hw, kMaxDecodeConcurrency);
 }
 
-void PkgBlockCache::DecodeLimiter::Acquire() {
+void PkgBlockCache::DecodeLimiter::Acquire(bool speculative) {
 	std::unique_lock lock(m_mutex);
-	m_cv.wait(lock, [this] { return m_active < m_limit; });
+	// Speculation leaves the last slot free so a demand decode never queues
+	// behind read-ahead work. With a single slot there is nothing to reserve.
+	const unsigned usable = speculative && m_limit > 1 ? m_limit - 1 : m_limit;
+	m_cv.wait(lock, [this, usable] { return m_active < usable; });
 	++m_active;
 }
 
@@ -107,7 +143,9 @@ void PkgBlockCache::DecodeLimiter::Release() {
 		std::lock_guard lock(m_mutex);
 		--m_active;
 	}
-	m_cv.notify_one();
+	// Wake every waiter: with a reserved slot, the first woken thread may not be
+	// the one the freed slot is meant for.
+	m_cv.notify_all();
 }
 
 void PkgBlockCache::TouchLocked(Entry& entry, const PkgBlockKey& key) {
@@ -129,6 +167,8 @@ void PkgBlockCache::InsertLocked(const PkgBlockKey& key, Block data) {
 	it->second.lru = m_lru.begin();
 	m_cacheBytes += it->second.data->size();
 
+	// Eviction drops the LRU tail. The key is also the list node (no search),
+	// so each eviction stays O(1) even with the larger default budget.
 	while (m_cacheBytes > m_budgetBytes && !m_lru.empty()) {
 		const PkgBlockKey victimKey = m_lru.back();
 		m_lru.pop_back();
@@ -144,7 +184,8 @@ void PkgBlockCache::InsertLocked(const PkgBlockKey& key, Block data) {
 	}
 }
 
-PkgBlockCache::Lookup PkgBlockCache::GetOrDecode(const PkgBlockKey& key, const Decoder& decode) {
+PkgBlockCache::Lookup PkgBlockCache::GetOrDecode(const PkgBlockKey& key, const Decoder& decode,
+                                                bool speculative) {
 	Common::Trace::Scope trace("pkg", "pkg.cache");
 	trace.U("pkg", key.package_id).U("block", key.block_index);
 	// Phase 1: cache hit or join an in-flight decode. The cache lock is never
@@ -186,7 +227,7 @@ PkgBlockCache::Lookup PkgBlockCache::GetOrDecode(const PkgBlockKey& key, const D
 		Block              data;
 		std::exception_ptr error;
 		try {
-			Slot slot(m_limiter);
+			Slot slot(m_limiter, speculative);
 			data = decode();
 		} catch (...) {
 			error = std::current_exception();

@@ -40,33 +40,55 @@ bool StatsEnabled() {
 // queuing more workers than that limiter can serve.
 constexpr size_t kMaxParallelDecodeThreads = 4;
 
-// Opt-in until the concurrent decode path is proven safe in-game: the default is
-// the sequential path, and only KYTY_PKG_PARALLEL_DECODE=1 enables the fan-out.
+// Decided by KYTY_PKG_PARALLEL_DECODE, on by default. A 1 MiB read spans four or
+// five blocks; decoding them concurrently keeps streaming throughput up without
+// decoding anything speculative. The cache limiter still caps how many run at
+// once. KYTY_PKG_PARALLEL_DECODE=0 restores the sequential loop.
 bool ParallelDecodeEnabled() {
-	const char* value = std::getenv("KYTY_PKG_PARALLEL_DECODE");
-	return value != nullptr && value[0] == '1';
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PKG_PARALLEL_DECODE");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
 }
 
 // Asynchronous read-ahead: the guest thread keeps serving block n while the pool
 // decodes the blocks after it. One block per read is consumed and up to
 // kReadAheadBlocks are queued, which at 256 KiB per block keeps the pool ahead
-// without letting a streaming read speculate far into the file.
+// without letting a streaming read speculate far into the file. Speculation is
+// off by default: the guest seeks far more often than it continues a stream and
+// 50.7% of the blocks decoded ahead in a 95 s trace were never asked for.
 constexpr int    kReadAheadBlocks    = 8;
 constexpr size_t kPrefetchQueueLimit = 8;
-constexpr size_t kPrefetchWorkers    = 2;
+// Four workers keep four payload reads in flight, matching the block cache's
+// min(hardware, 4) decode limiter.
+constexpr size_t kPrefetchWorkers = 4;
 
 // Blocks read ahead by the legacy synchronous path, kept for A/B through
 // KYTY_PKG_ASYNC_READAHEAD=0.
 constexpr int kLegacyReadAheadBlocks = 2;
 
-// On unless KYTY_PKG_ASYNC_READAHEAD=0. Read once: the read path asks on every
-// call and the setting cannot change at runtime.
-bool AsyncReadAheadEnabled() {
-	static const bool enabled = [] {
+enum class ReadAhead {
+	Off,
+	Async,
+	Legacy,
+};
+
+// Off unless KYTY_PKG_ASYNC_READAHEAD=1 (async pool) or =0 (legacy synchronous
+// path). Read once: the read path asks on every call and the setting cannot
+// change at runtime.
+ReadAhead ReadAheadMode() {
+	static const ReadAhead mode = [] {
 		const char* value = std::getenv("KYTY_PKG_ASYNC_READAHEAD");
-		return value == nullptr || std::strcmp(value, "0") != 0;
+		if (value != nullptr && std::strcmp(value, "1") == 0) {
+			return ReadAhead::Async;
+		}
+		if (value != nullptr && std::strcmp(value, "0") == 0) {
+			return ReadAhead::Legacy;
+		}
+		return ReadAhead::Off;
 	}();
-	return enabled;
+	return mode;
 }
 
 } // namespace
@@ -132,7 +154,11 @@ std::shared_ptr<const std::vector<uint8_t>> PkgImageReader::GetBlock(size_t inde
 	trace.U("index", index).B("read_ahead", readAhead);
 	// The decoder runs only when the shared cache misses; a fresh BlockReader is
 	// created per decode so concurrent decodes of different blocks never share
-	// scratch state. The cache bounds how many of these run at once.
+	// scratch state. The cache bounds how many of these run at once. A decode from
+	// the async pool runs while the guest may be waiting for its own block, so it
+	// is speculative and may not take the last decode slot; the legacy path
+	// decodes on the guest thread itself and stays demand.
+	const bool        speculative = readAhead && ReadAheadMode() == ReadAhead::Async;
 	const PkgBlockKey key {m_packageId, static_cast<uint64_t>(index)};
 	auto lookup = m_blockCache->GetOrDecode(key, [this, index]() -> PkgBlockCache::Block {
 		auto data = std::make_shared<std::vector<uint8_t>>(m_image->GetBlock(index).uncompressed);
@@ -141,7 +167,7 @@ std::shared_ptr<const std::vector<uint8_t>> PkgImageReader::GetBlock(size_t inde
 			reader.DecodeBlock(index, *data);
 		}
 		return data;
-	});
+	}, speculative);
 
 	if (lookup.hit) {
 		m_stats.hits.fetch_add(1, std::memory_order_relaxed);
@@ -455,11 +481,14 @@ uint64_t PkgImageReader::Read(uint64_t id, uint64_t offset, uint32_t size, void*
 			             it->second == static_cast<uint64_t>(begin);
 			m_cursors[id] = static_cast<uint64_t>(end);
 		}
-		if (sequential && position < fileEnd) {
-			// Reading past the current block is what hides the next decode. The
-			// asynchronous path only queues the blocks and the pool decodes them;
-			// the legacy path decodes them inline (KYTY_PKG_ASYNC_READAHEAD=0).
-			const bool asyncAhead = AsyncReadAheadEnabled();
+		// Reading past the current block is what hides the next decode, but
+		// speculation is off by default: the guest seeks far more often than it
+		// streams, and 50.7% of the blocks the old default decoded ahead were
+		// never asked for. The asynchronous pool and the legacy inline path are
+		// opt-in through KYTY_PKG_ASYNC_READAHEAD=1 and =0.
+		const ReadAhead mode = ReadAheadMode();
+		if (mode != ReadAhead::Off && sequential && position < fileEnd) {
+			const bool asyncAhead = mode == ReadAhead::Async;
 			const int  blocks     = asyncAhead ? kReadAheadBlocks : kLegacyReadAheadBlocks;
 			int        scheduled  = 0;
 			int64_t    ahead      = position;

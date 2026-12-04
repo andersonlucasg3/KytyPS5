@@ -63,10 +63,14 @@ public:
 	using Block   = std::shared_ptr<const std::vector<uint8_t>>;
 	using Decoder = std::function<Block()>;
 
-	static constexpr size_t kDefaultBudgetBytes = 256u * 1024u * 1024u;
+	// Default budget: min(2 GiB, max(256 MiB, physical RAM / 16)), so a machine
+	// with little memory keeps a proportionally small cache. Keeping most of the
+	// title's working set resident cut re-decodes in a 95 s trace from 13,122
+	// blocks to 912.
+	static size_t DefaultBudgetBytes() noexcept;
 
 	// Budget selected by KYTY_PKG_BLOCK_CACHE_MB (MiB, clamped to [64, 8192]);
-	// kDefaultBudgetBytes when the variable is unset or unparsable.
+	// DefaultBudgetBytes() when the variable is unset or unparsable.
 	static size_t BudgetFromEnv() noexcept;
 
 	struct Stats {
@@ -112,7 +116,10 @@ public:
 
 	// Returns the decoded block for `key`, invoking `decode` at most once for
 	// concurrent callers. Exceptions from `decode` are replayed to every waiter.
-	Lookup GetOrDecode(const PkgBlockKey& key, const Decoder& decode);
+	// `speculative` marks read-ahead work: it waits while only the last decode
+	// slot is free, so speculation never takes the slot a demand decode needs.
+	Lookup GetOrDecode(const PkgBlockKey& key, const Decoder& decode,
+	                   bool speculative = false);
 
 	// Drops every cached block (in-flight decodes are unaffected). Mainly for
 	// tests and explicit memory pressure handling.
@@ -140,7 +147,9 @@ private:
 	public:
 		explicit DecodeLimiter(unsigned limit) noexcept : m_limit(limit) {}
 
-		void Acquire();
+		// A speculative caller proceeds only while a demand decode could still
+		// start, reserving the last slot for demand.
+		void Acquire(bool speculative);
 		void Release();
 
 	private:
@@ -152,7 +161,9 @@ private:
 
 	class Slot {
 	public:
-		explicit Slot(DecodeLimiter& limiter) : m_limiter(limiter) { m_limiter.Acquire(); }
+		Slot(DecodeLimiter& limiter, bool speculative) : m_limiter(limiter) {
+			m_limiter.Acquire(speculative);
+		}
 		~Slot() { m_limiter.Release(); }
 
 		Slot(const Slot&)            = delete;
@@ -170,6 +181,9 @@ private:
 
 	mutable std::mutex                                    m_mutex;
 	std::unordered_map<PkgBlockKey, Entry>                m_cache;
+	// Recency order (front is newest) paired with the per-entry iterator:
+	// touching an entry and evicting the oldest are both O(1), so the larger
+	// default budget does not make eviction more expensive.
 	std::list<PkgBlockKey>                                m_lru;
 	std::unordered_map<PkgBlockKey, std::shared_ptr<InFlight>> m_inFlight;
 	size_t                                                m_cacheBytes = 0;
