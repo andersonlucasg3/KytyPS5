@@ -7,6 +7,7 @@
 #include "common/profiler.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/bufferStats.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -169,9 +170,11 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		    ForgetColorMetadataChecks(address, bytes);
 	    });
 	if (copies.empty()) {
+		BufferStats::NoteCall(buffer_address, 0, 0);
 		return false;
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
+	BufferStats::NoteCall(buffer_address, copies.size(), total_size);
 
 	auto download = m_download_buffer.MapDownload(total_size, 64);
 	for (auto& copy: copies) {
@@ -218,13 +221,16 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		}
 	};
 	if constexpr (async) {
+		BufferStats::NoteAsync();
 		m_scheduler.DeferPriorityOperation(
 		    std::move(publish),
 		    GuestRange {.address = buffer_address + first_offset, .size = end_offset - first_offset});
 	} else {
-		const auto tick = m_scheduler.CurrentTick();
+		const auto tick       = m_scheduler.CurrentTick();
+		const auto wait_start = BufferStats::NowNs();
 		m_scheduler.Wait(tick);
 		m_scheduler.WaitPriorityOperations(tick);
+		BufferStats::NoteSyncWait(BufferStats::NowNs() - wait_start);
 		publish();
 	}
 	return true;
