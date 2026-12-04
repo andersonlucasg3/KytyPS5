@@ -26,6 +26,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -64,13 +65,22 @@ public:
 
 	static constexpr size_t kDefaultBudgetBytes = 256u * 1024u * 1024u;
 
+	// Budget selected by KYTY_PKG_BLOCK_CACHE_MB (MiB, clamped to [64, 8192]);
+	// kDefaultBudgetBytes when the variable is unset or unparsable.
+	static size_t BudgetFromEnv() noexcept;
+
 	struct Stats {
 		uint64_t hits             = 0;
 		uint64_t misses           = 0;
 		uint64_t decodes          = 0;
 		uint64_t coalesced_waits  = 0;
 		uint64_t evictions        = 0;
+		uint64_t bytes_evicted    = 0;
 		uint64_t bytes_decoded    = 0;
+		// Instantaneous gauges, filled by Snapshot().
+		size_t   cache_bytes      = 0;
+		size_t   entries          = 0;
+		size_t   in_flight        = 0;
 	};
 
 	// Result flags let a reader keep per-package statistics without inspecting
@@ -85,7 +95,7 @@ public:
 	};
 
 	// `maxConcurrentDecodes == 0` selects DefaultDecodeConcurrency().
-	explicit PkgBlockCache(size_t budgetBytes = kDefaultBudgetBytes,
+	explicit PkgBlockCache(size_t budgetBytes = BudgetFromEnv(),
 	                       unsigned maxConcurrentDecodes = 0);
 	~PkgBlockCache();
 
@@ -153,6 +163,9 @@ private:
 
 	void TouchLocked(Entry& entry, const PkgBlockKey& key);
 	void InsertLocked(const PkgBlockKey& key, Block data);
+	// Periodic [PKGCACHE] line. Copies the counters under m_mutex, then formats
+	// and logs outside it, so a decode never waits on I/O.
+	void StatsLoop();
 
 	mutable std::mutex                                    m_mutex;
 	std::unordered_map<PkgBlockKey, Entry>                m_cache;
@@ -162,6 +175,11 @@ private:
 	size_t                                                m_budgetBytes;
 	Stats                                                 m_stats;
 	DecodeLimiter                                         m_limiter;
+
+	std::thread             m_statsThread;
+	std::mutex              m_statsMutex;
+	std::condition_variable m_statsCv;
+	bool                    m_statsStop = false;
 };
 
 } // namespace Common::Pkg

@@ -1,8 +1,12 @@
 #include "common/pkg/pkgBlockCache.h"
 
+#include "common/logging/log.h"
 #include "common/trace.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <fmt/format.h>
 #include <thread>
 #include <utility>
 
@@ -12,13 +16,50 @@ namespace {
 
 constexpr unsigned kMaxDecodeConcurrency = 4;
 
+constexpr size_t kMinBudgetMb     = 64;
+constexpr size_t kMaxBudgetMb     = 8192;
+
+constexpr auto   kStatsInterval = std::chrono::seconds {5};
+constexpr double kMib           = 1024.0 * 1024.0;
+
+// Returns the requested budget in MiB clamped to [kMinBudgetMb, kMaxBudgetMb],
+// or 0 when the variable is unset/unparsable so the caller keeps the default.
+size_t ReadBudgetMb(const char* value) {
+	if (value == nullptr || value[0] == '\0' || value[0] == '-') {
+		return 0;
+	}
+	char*                    end = nullptr;
+	const unsigned long long mb  = std::strtoull(value, &end, 10);
+	if (end == value) {
+		return 0;
+	}
+	return static_cast<size_t>(std::clamp<unsigned long long>(mb, kMinBudgetMb, kMaxBudgetMb));
+}
+
 } // namespace
+
+size_t PkgBlockCache::BudgetFromEnv() noexcept {
+	const size_t mb = ReadBudgetMb(std::getenv("KYTY_PKG_BLOCK_CACHE_MB"));
+	return mb == 0 ? kDefaultBudgetBytes : mb * 1024u * 1024u;
+}
 
 PkgBlockCache::PkgBlockCache(size_t budgetBytes, unsigned maxConcurrentDecodes)
     : m_budgetBytes(budgetBytes),
-      m_limiter(maxConcurrentDecodes == 0 ? DefaultDecodeConcurrency() : maxConcurrentDecodes) {}
+      m_limiter(maxConcurrentDecodes == 0 ? DefaultDecodeConcurrency() : maxConcurrentDecodes) {
+	LOGF("[PKGCACHE] budget=%zuMiB\n", m_budgetBytes / (1024u * 1024u));
+	m_statsThread = std::thread([this] { StatsLoop(); });
+}
 
-PkgBlockCache::~PkgBlockCache() = default;
+PkgBlockCache::~PkgBlockCache() {
+	{
+		std::lock_guard lock(m_statsMutex);
+		m_statsStop = true;
+	}
+	m_statsCv.notify_all();
+	if (m_statsThread.joinable()) {
+		m_statsThread.join();
+	}
+}
 
 std::shared_ptr<PkgBlockCache> PkgBlockCache::Shared() {
 	// Function-local static: initialised once, thread-safe, and outlives readers
@@ -75,7 +116,9 @@ void PkgBlockCache::InsertLocked(const PkgBlockKey& key, Block data) {
 		if (victim == m_cache.end()) {
 			continue;
 		}
-		m_cacheBytes -= victim->second.data->size();
+		const size_t victimBytes = victim->second.data->size();
+		m_cacheBytes -= victimBytes;
+		m_stats.bytes_evicted += victimBytes;
 		m_cache.erase(victim);
 		++m_stats.evictions;
 	}
@@ -169,9 +212,50 @@ void PkgBlockCache::Clear() {
 	m_cacheBytes = 0;
 }
 
+void PkgBlockCache::StatsLoop() {
+	using Clock = std::chrono::steady_clock;
+	uint64_t lastDecodes = 0;
+	auto     lastLog     = Clock::now();
+
+	std::unique_lock lock(m_statsMutex);
+	while (!m_statsCv.wait_for(lock, kStatsInterval, [this] { return m_statsStop; })) {
+		// Snapshot takes m_mutex only to copy the counters; formatting and the
+		// log write happen with no cache lock held.
+		lock.unlock();
+		const auto   now = Clock::now();
+		const double dt  = std::chrono::duration<double>(now - lastLog).count();
+		lastLog          = now;
+		const auto   stats = Snapshot();
+		const double decodesPerSecond =
+		    dt > 0.0 ? static_cast<double>(stats.decodes - lastDecodes) / dt : 0.0;
+		lastDecodes = stats.decodes;
+		const double lookups = static_cast<double>(stats.hits + stats.misses);
+		const double hitRate =
+		    lookups > 0.0 ? 100.0 * static_cast<double>(stats.hits) / lookups : 0.0;
+		const double usedPercent =
+		    m_budgetBytes == 0 ? 0.0
+		                       : 100.0 * static_cast<double>(stats.cache_bytes) /
+		                             static_cast<double>(m_budgetBytes);
+		LOGF("%s\n",
+		     fmt::format("[PKGCACHE] dt={:.1f}s budget={:.0f}MiB used={:.1f}MiB ({:.1f}%) "
+		                 "entries={} in_flight={} | hits={} misses={} hit={:.1f}% decodes={} "
+		                 "({:.1f}/s) waits={} evictions={} evicted={:.1f}MiB",
+		                 dt, static_cast<double>(m_budgetBytes) / kMib,
+		                 static_cast<double>(stats.cache_bytes) / kMib, usedPercent, stats.entries,
+		                 stats.in_flight, stats.hits, stats.misses, hitRate, stats.decodes,
+		                 decodesPerSecond, stats.coalesced_waits, stats.evictions,
+		                 static_cast<double>(stats.bytes_evicted) / kMib)
+		         .c_str());
+		lock.lock();
+	}
+}
+
 PkgBlockCache::Stats PkgBlockCache::Snapshot() const {
 	std::lock_guard lock(m_mutex);
 	Stats           copy = m_stats;
+	copy.cache_bytes     = m_cacheBytes;
+	copy.entries         = m_cache.size();
+	copy.in_flight       = m_inFlight.size();
 	return copy;
 }
 
