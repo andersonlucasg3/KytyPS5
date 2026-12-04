@@ -333,6 +333,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
+	const GpuWaitStats::ScopedTimer submit_timer(GpuWaitStats::Point::Submit);
 
 	m_command.End();
 	const auto buffer   = m_command.m_buffer;
@@ -343,6 +344,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	uint64_t   tick;
 	{
 		Common::LockGuard lock(graphics.queue_mutex);
+		const GpuWaitStats::ScopedTimer lock_timer(GpuWaitStats::Point::SubmitLock);
 		tick = m_master.NextTick();
 		submit.AddSignal(m_master.Handle(), tick);
 

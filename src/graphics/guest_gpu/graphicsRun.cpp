@@ -12,6 +12,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/gpuWaitStats.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
@@ -183,17 +184,21 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 		return;
 	}
 	std::binary_semaphore done {0};
+	GpuWaitStats::NoteSyncBounceCall();
 	SendCommand([operation = std::move(command), &done]() mutable {
 		operation();
 		done.release();
 	});
+	const auto start = GpuWaitStats::NowNs();
 	done.acquire();
+	GpuWaitStats::NoteSyncBounceBlocked(GpuWaitStats::NowNs() - start);
 }
 
 void GuestGpu::Submit(std::span<const uint32_t> commands) {
 	if (commands.empty()) {
 		return;
 	}
+	GpuWaitStats::NoteCommandBuffer(commands.size());
 	Submission submission;
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 0;
@@ -531,6 +536,7 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 				if (selected_queue < 0) {
 					gpu->m_processing = false;
+					GpuWaitStats::NoteBlockedPoll();
 					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
 					for (auto& queue: gpu->m_queues) {
 						if (!queue.empty()) {
